@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Added Membership Circuits in `spflow.zoo.mc`: the `MembershipCircuit` wrapper and the `membership_pvalues` function test for every data row whether it is a sample of a circuit and return a p-value, with combination rules for sum and product nodes (arithmetic mean, Fisher, Simes, Bonferroni, harmonic mean variants, maximum), exact, mid-p and randomized p-values at discrete leaves, marginal handling of missing values, and goodness-of-fit tests on the resulting p-values.
+
 ### Fixed
 - Fixed sum weights possibly becoming NaN during EM-based optimization
 

@@ -20,3 +20,4 @@ High-level zoo models can be imported directly from the root package::
    cms
    socs
    pic
+   mc
