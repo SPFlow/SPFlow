@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Added convenience re-exports of the high-level zoo models (`AutoencodingPC`, `ConvPc`, `Einet`, `NaiveBayes`, `RatSPN`, `SOCS`, `ExpSOCS`, `SOSModel`, `ExpSOSModel`) from `spflow.zoo`, so they can be imported directly, e.g. `from spflow.zoo import RatSPN`.
+
 ### Fixed
 - Fixed sum weights possibly becoming NaN during EM-based optimization
 
