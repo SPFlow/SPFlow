@@ -8,7 +8,7 @@ Reference
 
 PICs are described in the NeurIPS 2024 paper:
 
-- `Scaling Continuous Latent Variable Models as Probabilistic Integral Circuits <https://arxiv.org/abs/2410.02410>`_
+- `Scaling Continuous Latent Variable Models as Probabilistic Integral Circuits <https://arxiv.org/abs/2406.06494>`_
 
 Overview
 --------

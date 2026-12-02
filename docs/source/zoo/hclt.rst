@@ -8,8 +8,8 @@ Reference
 
 HCLTs and their learning algorithms are discussed in:
 
-- `Learning Hidden Chow-Liu Trees <https://arxiv.org/abs/2106.10332>`_ (Liu & Van den Broeck, 2021)
-- `Probabilistic Circuits: A Unifying Framework for Tractable Probabilistic Models <https://starai.cs.ucla.edu/papers/ChoiProbCirc20.pdf>`_ (Choi et al., 2020)
+- `Tractable Regularization of Probabilistic Circuits <https://arxiv.org/abs/2106.02264>`_ (Liu & Van den Broeck, NeurIPS 2021)
+- `Probabilistic Circuits: A Unifying Framework for Tractable Probabilistic Models <https://starai.cs.ucla.edu/papers/ProbCirc20.pdf>`_ (Choi et al., 2020)
 
 Overview
 --------
