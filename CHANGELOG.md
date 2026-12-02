@@ -27,7 +27,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `learn_spn` and `learn_prometheus` dropping leaf hyperparameters when instantiating leaf templates on scope partitions (e.g. Categorical `K`, Binomial `total_count`, Uniform bounds), which made them fail for any leaf with required constructor arguments. Leaf templates with more than one repetition are now rejected explicitly instead of being reduced to one. Added `LeafModule.instantiate_for_scope` for creating an untrained leaf with the same configuration over a sub-scope.
 - Fixed Bernoulli and Geometric MLE/EM updates letting the success probability reach exactly 1.0, which stored infinite logits and turned log-likelihoods and sum weights NaN during EM; the estimate now stays strictly below 1.
 - Fixed `expectation_maximization` iterating forever once the log-likelihood became NaN; both EM entry points now raise the new `spflow.exceptions.NumericalInstabilityError` on a NaN or infinite log-likelihood.
->>>>>>> 320201f142e7d3507587a18cf40b36c597059735
 
 ## [1.1.0] - 2026-03-08
 
