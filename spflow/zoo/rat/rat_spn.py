@@ -5,8 +5,8 @@ through randomized circuit construction, combining interpretability with
 expressiveness through tensorized operations.
 
 Reference:
-    Peharz, R., et al. (2020). "Random Sum-Product Networks: A Simple and
-    Effective Approach to Probabilistic Deep Learning." NeurIPS 2020.
+    Peharz, R., et al. (2019). "Random Sum-Product Networks: A Simple and
+    Effective Approach to Probabilistic Deep Learning." UAI 2019.
 """
 
 from __future__ import annotations
@@ -50,8 +50,8 @@ class RatSPN(Module, Classifier):
         scope (Scope): Combined scope of all leaf modules.
 
     Reference:
-        Peharz, R., et al. (2020). "Random Sum-Product Networks: A Simple and
-        Effective Approach to Probabilistic Deep Learning." NeurIPS 2020.
+        Peharz, R., et al. (2019). "Random Sum-Product Networks: A Simple and
+        Effective Approach to Probabilistic Deep Learning." UAI 2019.
     """
 
     def __init__(

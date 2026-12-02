@@ -6,9 +6,9 @@ Random and Tensorized Sum-Product Networks (RAT-SPNs) provide a principled appro
 Reference
 ---------
 
-RAT-SPNs are described in the NeurIPS 2020 paper:
+RAT-SPNs are described in the UAI 2019 paper:
 
-- `Random Sum-Product Networks: A Simple and Effective Approach to Probabilistic Deep Learning <https://proceedings.neurips.cc/paper/2020/hash/791ad60a80e6f66318e88863c0a51c4a-Abstract.html>`_
+- `Random Sum-Product Networks: A Simple and Effective Approach to Probabilistic Deep Learning <https://proceedings.mlr.press/v115/peharz20a.html>`_
 
 Overview
 --------

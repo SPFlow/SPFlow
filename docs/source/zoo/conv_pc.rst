@@ -8,7 +8,7 @@ Reference
 
 Convolutional architectures for Sum-Product Networks are inspired by:
 
-- `Convolutional Sum-Product Networks <https://arxiv.org/abs/1902.04687>`_ (Butko & Zhang, 2019)
+- `Deep Convolutional Sum-Product Networks <https://ojs.aaai.org/index.php/AAAI/article/view/4194>`_ (Butz et al., AAAI 2019)
 
 Overview
 --------

@@ -8,7 +8,7 @@ Reference
 
 Continuous Mixtures are described in:
 
-- `Continuous Mixtures of Tractable Probabilistic Models (AAAI 2023) <https://arxiv.org/abs/2209.11718>`_
+- `Continuous Mixtures of Tractable Probabilistic Models (AAAI 2023) <https://arxiv.org/abs/2209.10584>`_
 
 Overview
 --------
