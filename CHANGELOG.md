@@ -11,8 +11,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Added convenience re-exports of the high-level zoo models (`AutoencodingPC`, `ConvPc`, `Einet`, `NaiveBayes`, `RatSPN`, `SOCS`, `ExpSOCS`, `SOSModel`, `ExpSOSModel`) from `spflow.zoo`, so they can be imported directly, e.g. `from spflow.zoo import RatSPN`.
 
+### Changed
+- `rdc` now computes in float64 regardless of the input dtype and returns a float64 tensor. It previously ran in float32 despite `partition_by_rdc` switching the default dtype, which made RDC estimates much noisier than the reference implementation. Together with the RDC fixes below, structures learned with RDC-based partitioning (`learn_spn`, `learn_prometheus(similarity="rdc")`) may differ from earlier versions, substantially so on discrete data.
+
+### Removed
+- Removed the internal helpers `cca_loop`, `cca_loop_np` and `rankdata_ordinal` from `spflow.utils.rdc`.
+
 ### Fixed
 - Fixed sum weights possibly becoming NaN during EM-based optimization
+- Fixed `rdc` (and therefore `learn_spn` and `learn_prometheus(similarity="rdc")`) crashing with `max(): Expected reduction dim to be specified` on perfectly dependent features, e.g. duplicated discrete columns. `rdc_np` with `n > 1` now aggregates its own runs instead of calling the torch implementation.
+- Fixed `rdc` judging independent discrete features as strongly dependent: tied values were ranked by row order, so e.g. two independent binary features got an RDC of about 0.87 and `learn_spn` and `learn_prometheus(similarity="rdc")` almost never separated binary features. The copula transformation is now the empirical CDF, as in the RDC paper.
+- Fixed spurious RDC values close to 1 for discrete features with few values and for constant features. Canonical correlations are now computed from the numerical column space of the random features, as R's `cancor` does in the paper's reference implementation, instead of a binary search over the number of projections. Constant features now have an RDC of 0.
+- Fixed `rdc` failing on multi-column inputs and `rdc_np` failing when `x` and `y` have different numbers of columns.
 - Fixed `learn_spn` and `learn_prometheus` dropping leaf hyperparameters when instantiating leaf templates on scope partitions (e.g. Categorical `K`, Binomial `total_count`, Uniform bounds), which made them fail for any leaf with required constructor arguments. Leaf templates with more than one repetition are now rejected explicitly instead of being reduced to one. Added `LeafModule.instantiate_for_scope` for creating an untrained leaf with the same configuration over a sub-scope.
 
 ## [1.1.0] - 2026-03-08

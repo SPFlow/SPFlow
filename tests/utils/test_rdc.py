@@ -5,7 +5,7 @@ import pytest
 import torch
 
 import spflow.utils.rdc as rdc_module
-from spflow.utils.rdc import cca_loop, cca_loop_np, rdc, rdc_np, rankdata_ordinal
+from spflow.utils.rdc import rdc, rdc_np
 
 
 def _randn(*size: int, **kwargs) -> torch.Tensor:
@@ -119,84 +119,6 @@ class TestRDCParameters:
         assert 0.0 <= result.item() <= 1.0
 
 
-class TestRankdataOrdinal:
-    """Test rankdata_ordinal function."""
-
-    def test_rankdata_ordinal_basic(self):
-        """Test rankdata_ordinal with simple data."""
-        data = torch.tensor([3.0, 1.0, 2.0])
-        result = rankdata_ordinal(data)
-
-        # [3, 1, 2] -> ranks [3, 1, 2] (1-indexed)
-        expected = torch.tensor([3.0, 1.0, 2.0])
-        torch.testing.assert_close(result, expected, rtol=0.0, atol=0.0)
-
-    def test_rankdata_ordinal_duplicates(self):
-        """Test rankdata_ordinal with duplicate values."""
-        data = torch.tensor([2.0, 1.0, 2.0, 1.0])
-        result = rankdata_ordinal(data)
-
-        # Ordinal ranking assigns different ranks to ties based on position
-        # Results should be valid ranks
-        assert result.shape == data.shape
-        assert torch.all(result >= 1.0)
-        assert torch.all(result <= 4.0)
-
-    def test_rankdata_ordinal_all_same(self):
-        """Test rankdata_ordinal with all identical values."""
-        data = torch.tensor([5.0, 5.0, 5.0, 5.0])
-        result = rankdata_ordinal(data)
-
-        # Should assign different ranks based on position
-        assert result.shape == data.shape
-        assert len(torch.unique(result)) == 4  # All different ranks
-
-    def test_rankdata_ordinal_sorted_ascending(self):
-        """Test rankdata_ordinal with sorted ascending data."""
-        data = torch.tensor([1.0, 2.0, 3.0, 4.0])
-        result = rankdata_ordinal(data)
-
-        expected = torch.tensor([1.0, 2.0, 3.0, 4.0])
-        torch.testing.assert_close(result, expected, rtol=0.0, atol=0.0)
-
-    def test_rankdata_ordinal_sorted_descending(self):
-        """Test rankdata_ordinal with sorted descending data."""
-        data = torch.tensor([4.0, 3.0, 2.0, 1.0])
-        result = rankdata_ordinal(data)
-
-        expected = torch.tensor([4.0, 3.0, 2.0, 1.0])
-        torch.testing.assert_close(result, expected, rtol=0.0, atol=0.0)
-
-
-class TestCCALoop:
-    """Test cca_loop function."""
-
-    def test_cca_loop_basic(self):
-        """Test cca_loop with basic covariance matrix."""
-        k = 10
-
-        # Create a random covariance matrix
-        fX = _randn(100, k)
-        fY = _randn(100, k)
-        C = torch.cov(torch.hstack([fX, fY]).T)
-
-        result = cca_loop(k, C)
-
-        # Result should be in [0, 1]
-        assert 0.0 <= result.item() <= 1.0
-
-    def test_cca_loop_with_different_k(self):
-        """Test cca_loop with different k values."""
-
-        for k in [5, 10, 15]:
-            fX = _randn(100, k)
-            fY = _randn(100, k)
-            C = torch.cov(torch.hstack([fX, fY]).T)
-
-            result = cca_loop(k, C)
-            assert 0.0 <= result.item() <= 1.0
-
-
 class TestRDCNumPyVersion:
     """Test NumPy version of RDC."""
 
@@ -217,18 +139,6 @@ class TestRDCNumPyVersion:
         y = _np_randn(100, 1)
 
         result = rdc_np(x, y, k=10, n=1)
-
-        assert 0.0 <= result <= 1.0
-
-    def test_cca_loop_np_basic(self):
-        """Test cca_loop_np with NumPy arrays."""
-        k = 10
-
-        fX = _np_randn(100, k)
-        fY = _np_randn(100, k)
-        C = np.cov(np.hstack([fX, fY]).T)
-
-        result = cca_loop_np(k, C)
 
         assert 0.0 <= result <= 1.0
 
@@ -296,24 +206,21 @@ class TestRDCReproducibility:
 class TestRDCNumericalStability:
     """Test numerical stability of rdc."""
 
-    def test_rdc_binary_search_k_adjustment(self):
-        """Test k adjustment logic in rdc."""
-        # Large k might require adjustment
+    def test_rdc_many_projections_relative_to_samples(self):
+        """Test rdc when k is large relative to the number of samples."""
         x = _randn(50, 1)
         y = x + 0.5 * _randn(50, 1)
 
-        # k=20 might be too large for 50 samples, should adjust
+        # Most of the k=20 random features are numerically redundant and must be dropped
         result = rdc(x, y, k=20, n=1)
 
         assert 0.0 <= result.item() <= 1.0
 
-    def test_rdc_handles_complex_eigenvalues(self):
-        """Test rdc handles complex eigenvalues gracefully."""
-        # Create data that might produce complex eigenvalues
+    def test_rdc_independent_features_give_finite_result(self):
+        """Test rdc returns a finite value for independent features."""
         x = _randn(100, 1)
         y = _randn(100, 1)
 
-        # Should handle gracefully
         result = rdc(x, y, k=10, n=1)
 
         assert 0.0 <= result.item() <= 1.0
@@ -434,63 +341,7 @@ class TestRDCBranchCoverage:
 
         result = original_rdc(x, y, n=4)
 
-        torch.testing.assert_close(result, torch.tensor(0.4, dtype=x.dtype), rtol=0.0, atol=1e-6)
-
-    def test_rdc_real_eigenvalue_path(self, monkeypatch):
-        """rdc should support purely real eigenvalues and return sqrt(max(eigs))."""
-
-        def fake_eigvals(_matrix):
-            return torch.tensor([0.25], dtype=torch.float32)
-
-        monkeypatch.setattr(torch.linalg, "eigvals", fake_eigvals)
-
-        x = _randn(30, 1)
-        y = _randn(30, 1)
-        result = rdc(x, y, k=1, n=1)
-
-        torch.testing.assert_close(result, torch.tensor(0.5, dtype=result.dtype), rtol=0.0, atol=1e-6)
-
-    def test_cca_loop_handles_large_imaginary_part_then_converges(self, monkeypatch):
-        """cca_loop should reduce k when imaginary part is significant."""
-        eigvals_sequence = iter(
-            [
-                torch.tensor([0.2 + 0.1j], dtype=torch.complex64),
-                torch.tensor([0.36], dtype=torch.float32),
-                torch.tensor([0.36], dtype=torch.float32),
-                torch.tensor([0.36], dtype=torch.float32),
-            ]
-        )
-
-        def fake_eigvals(_matrix):
-            return next(eigvals_sequence)
-
-        monkeypatch.setattr(torch.linalg, "eigvals", fake_eigvals)
-
-        c = torch.eye(6, dtype=torch.float32)
-        result = cca_loop(3, c)
-
-        torch.testing.assert_close(result, torch.tensor(0.6, dtype=result.dtype), rtol=0.0, atol=1e-6)
-
-    def test_cca_loop_rejects_out_of_range_real_eigenvalues(self, monkeypatch):
-        """cca_loop should shrink k when real eigenvalues fall outside [0, 1]."""
-        eigvals_sequence = iter(
-            [
-                torch.tensor([1.2], dtype=torch.float32),
-                torch.tensor([0.49], dtype=torch.float32),
-                torch.tensor([0.49], dtype=torch.float32),
-                torch.tensor([0.49], dtype=torch.float32),
-            ]
-        )
-
-        def fake_eigvals(_matrix):
-            return next(eigvals_sequence)
-
-        monkeypatch.setattr(torch.linalg, "eigvals", fake_eigvals)
-
-        c = torch.eye(6, dtype=torch.float32)
-        result = cca_loop(3, c)
-
-        torch.testing.assert_close(result, torch.tensor(0.7, dtype=result.dtype), rtol=0.0, atol=1e-6)
+        torch.testing.assert_close(result, torch.tensor(0.4, dtype=torch.float64), rtol=0.0, atol=1e-6)
 
     def test_rdc_np_n_greater_1_skips_linalg_error(self, monkeypatch):
         """rdc_np should ignore LinAlgError runs and take median of successful values."""
@@ -510,7 +361,7 @@ class TestRDCBranchCoverage:
                 raise value
             return value
 
-        monkeypatch.setattr(rdc_module, "rdc", fake_recursive_call)
+        monkeypatch.setattr(rdc_module, "rdc_np", fake_recursive_call)
 
         x = _np_randn(20, 1)
         y = _np_randn(20, 1)
@@ -527,23 +378,156 @@ class TestRDCBranchCoverage:
 
         assert 0.0 <= result <= 1.0
 
-    def test_cca_loop_np_binary_search_fallback_paths(self, monkeypatch):
-        """cca_loop_np should run invalid->valid binary-search fallback branches."""
-        eigvals_sequence = iter(
-            [
-                np.array([1.1], dtype=np.float64),
-                np.array([0.25], dtype=np.float64),
-                np.array([0.25], dtype=np.float64),
-                np.array([0.25], dtype=np.float64),
-            ]
-        )
 
-        def fake_eigvals(_matrix):
-            return next(eigvals_sequence)
+class TestRDCPerfectDependence:
+    """Regression tests for perfectly dependent inputs, which used to crash the CCA eigenvalue search."""
 
-        monkeypatch.setattr(np.linalg, "eigvals", fake_eigvals)
+    @pytest.mark.parametrize("seed", range(50))
+    def test_rdc_identical_binary_features_returns_one(self, seed: int):
+        """Identical features are perfectly dependent, so rdc must return (almost) 1 instead of raising."""
+        torch.manual_seed(seed)
+        x = torch.randint(0, 2, (150,)).float()
 
-        c = np.eye(6)
-        result = cca_loop_np(3, c)
+        result = rdc(x, x.clone())
 
-        assert result == pytest.approx(0.5, abs=1e-8)
+        assert 0.99 <= result.item() <= 1.0
+
+
+class TestRDCPrecision:
+    """rdc computes in float64 regardless of the input dtype."""
+
+    @pytest.mark.parametrize("n", [1, 3])
+    def test_rdc_computes_in_float64(self, n: int):
+        x = _randn(100, dtype=torch.float32)
+        y = x + 0.5 * _randn(100, dtype=torch.float32)
+
+        result = rdc(x, y, k=10, n=n)
+
+        assert result.dtype == torch.float64
+
+
+class TestEmpiricalCdf:
+    """The copula transform is the empirical CDF, so tied values share a value."""
+
+    def test_ties_share_the_fraction_of_values_less_or_equal(self):
+        data = torch.tensor([[2.0], [1.0], [2.0], [1.0], [3.0]])
+
+        result = rdc_module._empirical_cdf(data)
+
+        expected = torch.tensor([[0.8], [0.4], [0.8], [0.4], [1.0]], dtype=torch.float64)
+        torch.testing.assert_close(result, expected)
+
+    def test_is_computed_per_column(self):
+        data = torch.tensor([[1.0, 5.0], [2.0, 5.0], [3.0, 4.0]])
+
+        result = rdc_module._empirical_cdf(data)
+
+        expected = torch.tensor([[1 / 3, 1.0], [2 / 3, 1.0], [1.0, 1 / 3]], dtype=torch.float64)
+        torch.testing.assert_close(result, expected)
+
+
+class TestCanonicalCorrelation:
+    """The largest canonical correlation between two feature blocks."""
+
+    def test_single_columns_give_absolute_pearson_correlation(self):
+        torch.manual_seed(0)
+        a = torch.randn(200, 1, dtype=torch.float64)
+        b = -0.5 * a + torch.randn(200, 1, dtype=torch.float64)
+
+        result = rdc_module._canonical_correlation(a, b)
+
+        torch.testing.assert_close(result, torch.corrcoef(torch.hstack([a, b]).T)[0, 1].abs())
+
+    def test_identical_blocks_give_one(self):
+        torch.manual_seed(0)
+        a = torch.randn(200, 3, dtype=torch.float64)
+
+        result = rdc_module._canonical_correlation(a, a.clone())
+
+        assert result.item() == pytest.approx(1.0, abs=1e-12)
+
+    def test_numerically_rank_deficient_block_is_not_inflated(self):
+        # A near-duplicate column adds only rounding-level noise; treating that noise as a feature direction
+        # would let it correlate with the other block.
+        torch.manual_seed(0)
+        a = torch.randn(200, 2, dtype=torch.float64)
+        b = torch.randn(200, 3, dtype=torch.float64)
+        a_near_duplicate = torch.hstack([a, a[:, :1] + 1e-13 * torch.randn(200, 1, dtype=torch.float64)])
+
+        result = rdc_module._canonical_correlation(a_near_duplicate, b)
+
+        torch.testing.assert_close(result, rdc_module._canonical_correlation(a, b))
+
+
+class TestRDCDiscreteFeatures:
+    """Discrete features have ties and few levels; neither may be mistaken for dependence."""
+
+    @pytest.mark.parametrize("seed", range(50))
+    def test_rdc_independent_binary_features_are_not_dependent(self, seed: int):
+        # Ties used to be ranked by row order, which made any two discrete features look dependent.
+        torch.manual_seed(seed)
+        x, y = torch.randint(0, 2, (2, 400)).float()
+
+        assert rdc(x, y).item() < 0.3
+
+    def test_rdc_constant_feature_returns_zero(self):
+        constant = torch.zeros(100)
+        other = _randn(100)
+
+        for a, b in [(constant, other), (other, constant), (constant, constant.clone())]:
+            result = rdc(a, b)
+            assert result.dtype == torch.float64
+            assert result.item() == 0.0
+
+    @pytest.mark.parametrize("seed", range(60))
+    def test_rdc_rank_deficient_discrete_features_no_spurious_dependence(self, seed: int):
+        # Few-level features give rank-deficient random features; rounding noise in the missing directions
+        # must not be read as correlation.
+        torch.manual_seed(seed)
+        x4, y4 = torch.randint(0, 4, (2, 400)).float()
+        binary = torch.randint(0, 2, (400,)).float()
+        continuous = _randn(400)
+
+        assert rdc(x4, y4).item() < 0.3
+        assert rdc(binary, continuous).item() < 0.3
+
+
+class TestRDCMultiColumn:
+    """rdc accepts (samples, variables) inputs."""
+
+    def test_rdc_detects_dependence_on_one_of_several_columns(self):
+        torch.manual_seed(0)
+        x = _randn(400, 2)
+        dependent = x[:, 1:] ** 2 + 0.3 * _randn(400, 1)
+        independent = _randn(400, 1)
+
+        assert rdc(x, dependent).item() > 0.8
+        assert rdc(x, independent).item() < 0.3
+
+    def test_rdc_np_accepts_different_column_counts(self):
+        rng = np.random.default_rng(0)
+        x = rng.standard_normal((400, 2))
+        y = x[:, 1:] ** 2 + 0.3 * rng.standard_normal((400, 1))
+
+        assert rdc_np(x, y) > 0.8
+
+
+class TestRDCNumPyParity:
+    """rdc_np is a NumPy reference of rdc and draws the same random projections."""
+
+    @pytest.mark.parametrize("kind", ["continuous", "discrete"])
+    def test_rdc_np_matches_rdc_under_same_seed(self, kind: str):
+        torch.manual_seed(0)
+        if kind == "continuous":
+            x = _randn(300, dtype=torch.float64)
+            y = x + _randn(300, dtype=torch.float64)
+        else:
+            x = torch.randint(0, 4, (300,)).double()
+            y = torch.where(torch.rand(300) < 0.5, x, torch.randint(0, 4, (300,)).double())
+
+        torch.manual_seed(1)
+        expected = rdc(x, y).item()
+        torch.manual_seed(1)
+        result = rdc_np(x.numpy(), y.numpy())
+
+        assert result == pytest.approx(expected, abs=1e-8)

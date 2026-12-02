@@ -2,14 +2,28 @@ import numpy as np
 import torch
 from scipy.stats import rankdata
 
+# Relative singular-value cutoff for the numerical rank of a block of random features. It matches the default
+# tolerance of R's qr(), which cancor() uses for rank detection in the paper's reference implementation. Smaller
+# values admit near-noise feature directions and inflate the coefficient.
+_RANK_RTOL = 1e-7
+
 
 def rdc(x, y, f=torch.sin, k=20, s=1 / 6.0, n=1):
     """Computes the Randomized Dependence Coefficient.
 
     Source: https://github.com/garydoranjr/rdc/blob/master/rdc/rdc.py
 
+    Reference: Lopez-Paz, Hennig and Schölkopf, "The Randomized Dependence Coefficient", NIPS 2013.
+
     According to the paper, the coefficient should be relatively insensitive to
-    the settings of the f, k, and s parameters.
+    the settings of the f, k, and s parameters. The copula transformation is the
+    empirical CDF of each variable, so tied values (e.g. of discrete variables)
+    share a value. Canonical correlations are computed from the numerical column
+    space of the random features, so the few directions spanned by the features of
+    a discrete variable do not let rounding noise pass as correlation. The
+    computation runs in float64 regardless of the input dtype: in float32 the
+    canonical correlations are too noisy to compare against an independence
+    threshold.
 
     Args:
         x: Input tensor of shape (samples,) or (samples, variables).
@@ -21,7 +35,9 @@ def rdc(x, y, f=torch.sin, k=20, s=1 / 6.0, n=1):
             Defaults to 1.
 
     Returns:
-        Tensor: The Randomized Dependence Coefficient value.
+        Tensor: Scalar float64 tensor with the Randomized Dependence Coefficient in [0, 1].
+        It is exactly 0 if ``x`` or ``y`` is constant, since a constant is independent
+        of every variable.
     """
     if n > 1:
         values = []
@@ -30,183 +46,84 @@ def rdc(x, y, f=torch.sin, k=20, s=1 / 6.0, n=1):
                 values.append(rdc(x, y, f, k, s, 1))
             except torch.linalg.LinAlgError:
                 pass
-        return torch.median(torch.tensor(values, device=x.device, dtype=x.dtype))
+        return torch.median(torch.tensor(values, device=x.device, dtype=torch.float64))
 
     if len(x.shape) == 1:
         x = x.reshape((-1, 1))
     if len(y.shape) == 1:
         y = y.reshape((-1, 1))
 
-    # Copula Transformation
-    cx = torch.stack([rankdata_ordinal(xc) for xc in x.T], dim=1) / torch.prod(
-        x.new_tensor(x.shape, dtype=torch.float32)
-    )
-    cy = torch.stack([rankdata_ordinal(yc) for yc in y.T], dim=1) / torch.prod(
-        y.new_tensor(y.shape, dtype=torch.float32)
-    )
+    # Centering the features of a constant leaves a rounding residue along the same direction for x and y, which
+    # would read as perfect correlation.
+    if torch.all(x == x[0]) or torch.all(y == y[0]):
+        return torch.zeros((), dtype=torch.float64, device=x.device)
 
-    # Add a vector of ones so that w.x + b is just a dot product
-    O = torch.ones(cx.shape[0], 1, device=cx.device, dtype=cx.dtype)
-    X = torch.stack([cx, O], dim=1)
-    Y = torch.stack([cy, O], dim=1)
+    # Copula transformation, plus a vector of ones so that w.x + b is just a dot product
+    X = torch.cat([_empirical_cdf(x), torch.ones(x.shape[0], 1, dtype=torch.float64, device=x.device)], dim=1)
+    Y = torch.cat([_empirical_cdf(y), torch.ones(y.shape[0], 1, dtype=torch.float64, device=y.device)], dim=1)
 
     # Random linear projections
     Rx = (s / X.shape[1]) * torch.randn(X.shape[1], k, device=X.device, dtype=X.dtype)
     Ry = (s / Y.shape[1]) * torch.randn(Y.shape[1], k, device=Y.device, dtype=Y.dtype)
-    X = torch.mm(X.squeeze(-1), Rx)
-    Y = torch.mm(Y.squeeze(-1), Ry)
 
     # Apply non-linear function to random projections
-    fX = f(X)
-    fY = f(Y)
+    fX = f(X @ Rx)
+    fY = f(Y @ Ry)
 
-    # Compute full covariance matrix
-    C = torch.cov(torch.hstack([fX, fY]).T)
-
-    # Due to numerical issues, if k is too large,
-    # then rank(fX) < k or rank(fY) < k, so we need
-    # to find the largest k such that the eigenvalues
-    # (canonical correlations) are real-valued
-    k0 = k
-    lb = 1
-    ub = k
-    while True:
-        # Compute canonical correlations
-        Cxx = C[:k, :k]
-        Cyy = C[k0 : k0 + k, k0 : k0 + k]
-        Cxy = C[:k, k0 : k0 + k]
-        Cyx = C[k0 : k0 + k, :k]
-
-        eigs = torch.linalg.eigvals(
-            torch.mm(torch.mm(torch.linalg.pinv(Cxx), Cxy), torch.mm(torch.linalg.pinv(Cyy), Cyx))
-        )
-
-        # Handle complex eigenvalues properly
-        if torch.is_complex(eigs):
-            # Check if imaginary parts are negligible (numerical precision issues)
-            max_imag = torch.max(torch.abs(torch.imag(eigs)))
-            if max_imag > 1e-8:
-                # Significant imaginary parts indicate numerical issues
-                ub -= 1
-                k = (ub + lb) // 2
-                continue
-
-            # Use real parts for the range check
-            eigs_real = torch.real(eigs)
-            eigenvals_valid = 0 <= torch.min(eigs_real) and torch.max(eigs_real) <= 1
-        else:
-            # Real eigenvalues - use original logic
-            eigenvals_valid = 0 <= torch.min(eigs) and torch.max(eigs) <= 1
-
-        # Binary search if k is too large
-        if not eigenvals_valid:
-            ub -= 1
-            k = (ub + lb) // 2
-            continue
-
-        if lb == ub:
-            break
-        lb = k
-        if ub == lb + 1:
-            k = ub
-        else:
-            k = (ub + lb) // 2
-
-    # Return the square root of the maximum eigenvalue (using real part if complex)
-    if torch.is_complex(eigs):
-        return torch.sqrt(torch.max(torch.real(eigs)))
-    else:
-        return torch.sqrt(torch.max(eigs))
+    return _canonical_correlation(fX, fY)
 
 
-def cca_loop(k, C):
-    """Computes canonical correlations using binary search for numerical stability.
+def _empirical_cdf(x):
+    """Evaluates the empirical CDF of each column at its samples.
+
+    This is Eq. (3) of the RDC paper, ``P_n(x) = #{X_i <= x} / n``, so tied values share a value.
 
     Args:
-        k: Number of random projections to use.
-        C: Covariance matrix of shape (2*k, 2*k).
+        x: Tensor of shape (samples, variables).
 
     Returns:
-        Tensor: Square root of the maximum eigenvalue (canonical correlation).
+        Tensor: float64 tensor of the same shape with values in (0, 1].
     """
-    k0 = k
-    lb = 1
-    ub = k
-    while True:
-        # Compute canonical correlations
-        Cxx = C[:k, :k]
-        Cyy = C[k0 : k0 + k, k0 : k0 + k]
-        Cxy = C[:k, k0 : k0 + k]
-        Cyx = C[k0 : k0 + k, :k]
-
-        eigs = torch.linalg.eigvals(
-            torch.mm(torch.mm(torch.linalg.pinv(Cxx), Cxy), torch.mm(torch.linalg.pinv(Cyy), Cyx))
-        )
-
-        # Handle complex eigenvalues properly
-        if torch.is_complex(eigs):
-            # Check if imaginary parts are negligible (numerical precision issues)
-            max_imag = torch.max(torch.abs(torch.imag(eigs)))
-            if max_imag > 1e-8:
-                # Significant imaginary parts indicate numerical issues
-                ub -= 1
-                k = (ub + lb) // 2
-                continue
-
-            # Use real parts for the range check
-            eigs_real = torch.real(eigs)
-            eigenvals_valid = 0 <= torch.min(eigs_real) and torch.max(eigs_real) <= 1
-        else:
-            # Real eigenvalues - use original logic
-            eigenvals_valid = 0 <= torch.min(eigs) and torch.max(eigs) <= 1
-
-        # Binary search if k is too large
-        if not eigenvals_valid:
-            ub -= 1
-            k = (ub + lb) // 2
-            continue
-
-        if lb == ub:
-            break
-        lb = k
-        if ub == lb + 1:
-            k = ub
-        else:
-            k = (ub + lb) // 2
-
-    # Return the square root of the maximum eigenvalue (using real part if complex)
-    if torch.is_complex(eigs):
-        return torch.sqrt(torch.max(torch.real(eigs)))
-    else:
-        return torch.sqrt(torch.max(eigs))
+    columns = x.T.contiguous()
+    counts = torch.searchsorted(torch.sort(columns, dim=1).values, columns, right=True)
+    return (counts.to(torch.float64) / x.shape[0]).T
 
 
-def rankdata_ordinal(x):
-    """PyTorch equivalent of scipy.stats.rankdata(method='ordinal').
+def _canonical_correlation(fX, fY):
+    """Computes the largest canonical correlation between two blocks of features.
+
+    Both blocks are centered and replaced by orthonormal bases of their numerical column
+    spaces; the canonical correlations are the singular values of ``Qx^T Qy`` (Björck and
+    Golub), as in R's ``cancor``. Directions whose singular value is below ``_RANK_RTOL``
+    times the largest one are dropped, so rounding noise of rank-deficient blocks is not
+    read as correlation.
 
     Args:
-        x: Input tensor to rank.
+        fX: Tensor of shape (samples, features).
+        fY: Tensor of shape (samples, features).
 
     Returns:
-        Tensor: Ordinal ranks of the input values.
+        Tensor: Scalar tensor with the largest canonical correlation in [0, 1].
     """
-    # Get the indices that would sort the array
-    sorted_indices = torch.argsort(x)
+    Qx = _column_basis(fX)
+    Qy = _column_basis(fY)
+    if Qx.shape[1] == 0 or Qy.shape[1] == 0:
+        # No feature varies, so there is nothing to correlate.
+        return torch.zeros((), dtype=fX.dtype, device=fX.device)
+    return torch.linalg.svdvals(Qx.T @ Qy)[0].clamp(0.0, 1.0)
 
-    # Create ranks array
-    ranks = torch.empty_like(sorted_indices, dtype=torch.float)
-    ranks[sorted_indices] = torch.arange(1, len(x) + 1, dtype=torch.float, device=x.device)
 
-    return ranks
+def _column_basis(F):
+    """Orthonormal basis of the numerical column space of the centered ``F``."""
+    U, S, _ = torch.linalg.svd(F - F.mean(dim=0), full_matrices=False)
+    return U[:, : int((S > _RANK_RTOL * S[0]).sum())]
 
 
 def rdc_np(x, y, f=np.sin, k=20, s=1 / 6.0, n=1):
     """Computes the Randomized Dependence Coefficient using NumPy.
 
-    Source: https://github.com/garydoranjr/rdc/blob/master/rdc/rdc.py
-
-    According to the paper, the coefficient should be relatively insensitive to
-    the settings of the f, k, and s parameters.
+    NumPy reference of :func:`rdc`. It draws the same random projections with torch, so
+    both return the same value under the same torch seed.
 
     Args:
         x: Input array of shape (samples,) or (samples, variables).
@@ -218,13 +135,14 @@ def rdc_np(x, y, f=np.sin, k=20, s=1 / 6.0, n=1):
             Defaults to 1.
 
     Returns:
-        numpy.ndarray: The Randomized Dependence Coefficient value.
+        float: The Randomized Dependence Coefficient in [0, 1]. It is exactly 0 if ``x``
+        or ``y`` is constant.
     """
     if n > 1:
         values = []
         for i in range(n):
             try:
-                values.append(rdc(x, y, f, k, s, 1))
+                values.append(rdc_np(x, y, f, k, s, 1))
             except np.linalg.LinAlgError:
                 pass
         return np.median(values)
@@ -234,93 +152,34 @@ def rdc_np(x, y, f=np.sin, k=20, s=1 / 6.0, n=1):
     if len(y.shape) == 1:
         y = y.reshape((-1, 1))
 
-    # Copula Transformation
-    cx = np.column_stack([rankdata(xc, method="ordinal") for xc in x.T]) / float(x.size)
-    cy = np.column_stack([rankdata(yc, method="ordinal") for yc in y.T]) / float(y.size)
+    if np.all(x == x[0]) or np.all(y == y[0]):
+        return 0.0
 
-    # Add a vector of ones so that w.x + b is just a dot product
-    O = np.ones(cx.shape[0])
-    X = np.column_stack([cx, O])
-    Y = np.column_stack([cy, O])
+    # Copula transformation (rankdata's "max" ranks are the empirical CDF times n), plus a vector of ones
+    X = np.column_stack([rankdata(x, method="max", axis=0) / x.shape[0], np.ones(x.shape[0])])
+    Y = np.column_stack([rankdata(y, method="max", axis=0) / y.shape[0], np.ones(y.shape[0])])
 
     # Random linear projections
-    Rx = (s / X.shape[1]) * torch.randn(X.shape[1], k).cpu().numpy()
-    Ry = (s / Y.shape[1]) * torch.randn(X.shape[1], k).cpu().numpy()
-    X = np.dot(X, Rx)
-    Y = np.dot(Y, Ry)
+    Rx = (s / X.shape[1]) * torch.randn(X.shape[1], k, dtype=torch.float64).numpy()
+    Ry = (s / Y.shape[1]) * torch.randn(Y.shape[1], k, dtype=torch.float64).numpy()
 
     # Apply non-linear function to random projections
-    fX = f(X)
-    fY = f(Y)
+    fX = f(X @ Rx)
+    fY = f(Y @ Ry)
 
-    # Compute full covariance matrix
-    C = np.cov(np.hstack([fX, fY]).T)
-    # C = C.astype(np.float32)
-    # Due to numerical issues, if k is too large,
-    # then rank(fX) < k or rank(fY) < k, so we need
-    # to find the largest k such that the eigenvalues
-    # (canonical correlations) are real-valued
-    k0 = k
-    lb = 1
-    ub = k
-    while True:
-        # Compute canonical correlations
-        Cxx = C[:k, :k]
-        Cyy = C[k0 : k0 + k, k0 : k0 + k]
-        Cxy = C[:k, k0 : k0 + k]
-        Cyx = C[k0 : k0 + k, :k]
-
-        eigs = np.linalg.eigvals(np.dot(np.dot(np.linalg.pinv(Cxx), Cxy), np.dot(np.linalg.pinv(Cyy), Cyx)))
-
-        # Binary search if k is too large
-        if not (np.all(np.isreal(eigs)) and 0 <= np.min(eigs) and np.max(eigs) <= 1):
-            ub -= 1
-            k = (ub + lb) // 2
-            continue
-        if lb == ub:
-            break
-        lb = k
-        if ub == lb + 1:
-            k = ub
-        else:
-            k = (ub + lb) // 2
-
-    return np.sqrt(np.max(eigs))
+    return _canonical_correlation_np(fX, fY)
 
 
-def cca_loop_np(k, C):
-    """Computes canonical correlations using binary search for numerical stability (NumPy version).
+def _canonical_correlation_np(fX, fY):
+    """NumPy version of :func:`_canonical_correlation`."""
+    Qx = _column_basis_np(fX)
+    Qy = _column_basis_np(fY)
+    if Qx.shape[1] == 0 or Qy.shape[1] == 0:
+        return 0.0
+    return np.clip(np.linalg.svd(Qx.T @ Qy, compute_uv=False)[0], 0.0, 1.0)
 
-    Args:
-        k: Number of random projections to use.
-        C: Covariance matrix of shape (2*k, 2*k).
 
-    Returns:
-        numpy.ndarray: Square root of the maximum eigenvalue (canonical correlation).
-    """
-    k0 = k
-    lb = 1
-    ub = k
-    while True:
-        # Compute canonical correlations
-        Cxx = C[:k, :k]
-        Cyy = C[k0 : k0 + k, k0 : k0 + k]
-        Cxy = C[:k, k0 : k0 + k]
-        Cyx = C[k0 : k0 + k, :k]
-
-        eigs = np.linalg.eigvals(np.dot(np.dot(np.linalg.pinv(Cxx), Cxy), np.dot(np.linalg.pinv(Cyy), Cyx)))
-
-        # Binary search if k is too large
-        if not (np.all(np.isreal(eigs)) and 0 <= np.min(eigs) and np.max(eigs) <= 1):
-            ub -= 1
-            k = (ub + lb) // 2
-            continue
-        if lb == ub:
-            break
-        lb = k
-        if ub == lb + 1:
-            k = ub
-        else:
-            k = (ub + lb) // 2
-
-    return np.sqrt(np.max(eigs))
+def _column_basis_np(F):
+    """NumPy version of :func:`_column_basis`."""
+    U, S, _ = np.linalg.svd(F - F.mean(axis=0), full_matrices=False)
+    return U[:, : int(np.sum(S > _RANK_RTOL * S[0]))]

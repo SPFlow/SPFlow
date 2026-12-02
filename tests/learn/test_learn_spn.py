@@ -420,3 +420,29 @@ def test_learn_spn_rejects_leaf_templates_with_multiple_repetitions():
 
     with pytest.raises(InvalidParameterError, match="num_repetitions=1"):
         learn_spn(data, leaf_modules=template)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_learn_spn_handles_duplicated_discrete_feature(seed: int):
+    # A perfectly dependent feature pair drives the k=1 CCA eigenvalue in rdc just above 1 through
+    # rounding; this used to shrink the binary search to k=0 and crash on an empty eigenvalue tensor.
+    torch.manual_seed(seed)
+    base = torch.randint(0, 4, (400, 2)).float()
+    data = torch.stack([base[:, 0], base[:, 0], base[:, 1]], dim=1)
+
+    model = learn_spn(data, leaf_modules=Normal(scope=Scope([0, 1, 2])), min_instances_slice=100)
+
+    assert torch.isfinite(model.log_likelihood(data)).all()
+
+
+def test_partition_by_rdc_separates_independent_binary_features():
+    # Ties used to be ranked by row order, so all binary features looked mutually dependent and ended up
+    # in a single partition.
+    torch.manual_seed(0)
+    binary = torch.randint(0, 2, (400, 6)).float()
+    data = torch.cat([binary, binary[:, :1]], dim=1)  # feature 6 duplicates feature 0
+
+    partition_ids = partition_by_rdc(data, threshold=0.3)
+
+    assert len(torch.unique(partition_ids)) == 6
+    assert partition_ids[0] == partition_ids[6]
