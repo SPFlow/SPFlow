@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Added Membership Circuits in `spflow.zoo.mc`: the `MembershipCircuit` wrapper and the `membership_pvalues` function test for every data row whether it is a sample of a circuit and return a p-value, with combination rules for sum and product nodes (arithmetic mean, Fisher, Simes, Bonferroni, harmonic mean variants, maximum), exact, mid-p and randomized p-values at discrete leaves, marginal handling of missing values, and goodness-of-fit tests on the resulting p-values.
 - Added convenience re-exports of the high-level zoo models (`AutoencodingPC`, `ConvPc`, `Einet`, `NaiveBayes`, `RatSPN`, `SOCS`, `ExpSOCS`, `SOSModel`, `ExpSOSModel`) from `spflow.zoo`, so they can be imported directly, e.g. `from spflow.zoo import RatSPN`.
 
 ### Changed
@@ -24,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed spurious RDC values close to 1 for discrete features with few values and for constant features. Canonical correlations are now computed from the numerical column space of the random features, as R's `cancor` does in the paper's reference implementation, instead of a binary search over the number of projections. Constant features now have an RDC of 0.
 - Fixed `rdc` failing on multi-column inputs and `rdc_np` failing when `x` and `y` have different numbers of columns.
 - Fixed `learn_spn` and `learn_prometheus` dropping leaf hyperparameters when instantiating leaf templates on scope partitions (e.g. Categorical `K`, Binomial `total_count`, Uniform bounds), which made them fail for any leaf with required constructor arguments. Leaf templates with more than one repetition are now rejected explicitly instead of being reduced to one. Added `LeafModule.instantiate_for_scope` for creating an untrained leaf with the same configuration over a sub-scope.
+- Fixed Bernoulli and Geometric MLE/EM updates letting the success probability reach exactly 1.0, which stored infinite logits and turned log-likelihoods and sum weights NaN during EM; the estimate now stays strictly below 1.
+- Fixed `expectation_maximization` iterating forever once the log-likelihood became NaN; both EM entry points now raise the new `spflow.exceptions.NumericalInstabilityError` on a NaN or infinite log-likelihood.
+>>>>>>> 320201f142e7d3507587a18cf40b36c597059735
 
 ## [1.1.0] - 2026-03-08
 
