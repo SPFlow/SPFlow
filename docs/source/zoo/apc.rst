@@ -12,7 +12,7 @@ Reference
 
 APCs are described in:
 
-- `Tractable Representation Learning with Probabilistic Circuits (TMLR 2026) <https://openreview.net/pdf?id=h8D75pVKja>`_
+- `Tractable Representation Learning with Probabilistic Circuits (TMLR 2025) <https://openreview.net/pdf?id=h8D75pVKja>`_
 
 Main Components
 ---------------

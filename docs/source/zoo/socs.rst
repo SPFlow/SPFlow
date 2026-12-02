@@ -11,7 +11,7 @@ Reference
 
 The core SOCS / Σ2cmp construction is described in the AAAI paper:
 
-- `Sum of Squares Circuits (AAAI) <https://ojs.aaai.org/index.php/AAAI/article/view/34100>`_
+- `Sum of Squares Circuits (AAAI 2025) <https://ojs.aaai.org/index.php/AAAI/article/view/34100>`_
 
 Definition
 ----------
