@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import itertools
 import logging
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import torch
 from einops import rearrange, repeat
@@ -479,6 +479,19 @@ class PiecewiseLinear(LeafModule):
         For PiecewiseLinear, returns xs and ys nested lists.
         """
         return {"xs": self.xs, "ys": self.ys}
+
+    def _constructor_kwargs(self, feature_indices: list[int]) -> dict[str, Any]:
+        """Return fixed constructor arguments, restricted to ``feature_indices``.
+
+        Overrides the base fully because the constructor does not accept ``validate_args``.
+        See :meth:`LeafModule._constructor_kwargs`.
+        """
+        del feature_indices
+        return {
+            "out_channels": self.out_shape.channels,
+            "num_repetitions": self.out_shape.repetitions,
+            "alpha": self.alpha,
+        }
 
     def _compute_parameter_estimates(self, data: Tensor, weights: Tensor, bias_correction: bool) -> dict:
         """Not implemented for PiecewiseLinear - use initialize() instead."""

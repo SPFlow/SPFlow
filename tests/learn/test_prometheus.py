@@ -22,7 +22,7 @@ from spflow.learn.prometheus import (
 )
 from spflow.exceptions import InvalidParameterError, UnsupportedOperationError
 from spflow.meta import Scope
-from spflow.modules.leaves import Normal
+from spflow.modules.leaves import Binomial, Categorical, Normal
 from spflow.modules.leaves.leaf import LeafModule
 from spflow.modules.module import Module
 from spflow.modules.products import Product
@@ -336,3 +336,40 @@ def test_single_channel_falls_back_when_total_weight_non_positive(monkeypatch):
 
     # Non-positive mixture weight sum must trigger deterministic fallback root.
     assert model is root_fallback
+
+
+def test_prometheus_categorical_leaves_keep_template_k():
+    # Data only contains categories 0..3, so K=5 can only come from the template.
+    base = torch.randint(0, 4, (400, 3))
+    data = torch.stack([base[:, 0], base[:, 0], base[:, 1], base[:, 2]], dim=1).float()
+    template = Categorical(scope=Scope([0, 1, 2, 3]), K=5)
+
+    model = learn_prometheus(data=data, leaf_modules=template, min_instances_slice=100)
+
+    learned_leaves = [m for m in model.modules() if isinstance(m, Categorical)]
+    assert learned_leaves
+    assert all(leaf.K == 5 for leaf in learned_leaves)
+    assert torch.isfinite(model.log_likelihood(data)).all()
+
+
+def test_prometheus_binomial_leaves_keep_per_feature_total_count():
+    total_counts = torch.tensor([4.0, 6.0, 8.0, 10.0])
+    data = torch.stack([torch.randint(0, int(n) + 1, (300,)) for n in total_counts], dim=1).float()
+    template = Binomial(scope=Scope([0, 1, 2, 3]), total_count=total_counts.view(4, 1, 1))
+
+    model = learn_prometheus(data=data, leaf_modules=template, min_instances_slice=100)
+
+    learned_leaves = [m for m in model.modules() if isinstance(m, Binomial)]
+    assert learned_leaves
+    for leaf in learned_leaves:
+        expected = total_counts[list(leaf.scope.query)]
+        torch.testing.assert_close(leaf.total_count[:, 0, 0], expected)
+    assert torch.isfinite(model.log_likelihood(data)).all()
+
+
+def test_prometheus_rejects_leaf_templates_with_multiple_repetitions():
+    data = _randn(16, 2)
+    template = Normal(scope=Scope([0, 1]), out_channels=1, num_repetitions=2)
+
+    with pytest.raises(InvalidParameterError, match="num_repetitions=1"):
+        learn_prometheus(data=data, leaf_modules=template)

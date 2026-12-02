@@ -1,3 +1,5 @@
+from typing import Any
+
 import torch
 from einops import rearrange
 from torch import Tensor, nn
@@ -121,6 +123,13 @@ class Categorical(LeafModule):
     def params(self) -> dict[str, Tensor]:
         """Returns distribution parameters."""
         return {"logits": self.logits}
+
+    def _constructor_kwargs(self, feature_indices: list[int]) -> dict[str, Any]:
+        """Return fixed constructor arguments, restricted to ``feature_indices``.
+
+        See :meth:`LeafModule._constructor_kwargs`.
+        """
+        return {**super()._constructor_kwargs(feature_indices), "K": self.K}
 
     def _compute_parameter_estimates(
         self, data: Tensor, weights: Tensor, bias_correction: bool

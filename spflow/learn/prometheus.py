@@ -323,9 +323,7 @@ def _create_partitioned_mv_leaf(
         if not intersection:
             continue
 
-        leaf = leaf_module.__class__(
-            scope=Scope(sorted(intersection)), out_channels=leaf_module.out_shape.channels
-        ).to(data.device)
+        leaf = leaf_module.instantiate_for_scope(Scope(sorted(intersection))).to(data.device)
         leaf.maximum_likelihood_estimation(data)
         leaves.append(leaf)
 
@@ -534,6 +532,14 @@ def learn_prometheus(
         raise InvalidTypeError(
             f"'leaf_modules' must be a LeafModule or list[LeafModule], got {type(leaf_modules)}."
         )
+
+    # Learned sum weights assume a single repetition, so templates must not carry more.
+    for leaf_module in leaf_modules:
+        if leaf_module.out_shape.repetitions != 1:
+            raise InvalidParameterError(
+                f"Prometheus requires leaf templates with num_repetitions=1, but "
+                f"{leaf_module.__class__.__name__} has {leaf_module.out_shape.repetitions}."
+            )
 
     if out_channels < 1:
         raise InvalidParameterError(f"'out_channels' must be >= 1, got {out_channels}.")

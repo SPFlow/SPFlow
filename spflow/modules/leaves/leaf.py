@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Optional, Dict, Callable, Iterable, Union
+from typing import Any, Optional, Dict, Callable, Iterable, Union
 
 import numpy as np
 import torch
 from einops import rearrange, repeat
 from torch import Tensor
 
-from spflow.exceptions import MissingCacheError, ShapeError, UnsupportedOperationError
+from spflow.exceptions import (
+    InvalidParameterError,
+    MissingCacheError,
+    ShapeError,
+    UnsupportedOperationError,
+)
 from spflow.meta.data.interval_evidence import IntervalEvidence
 from spflow.meta.data.scope import Scope
 from spflow.modules.module import Module
@@ -246,6 +251,54 @@ class LeafModule(Module, ABC):
             Dictionary of marginalized parameters.
         """
         return {k: v[indices] for k, v in self.params().items()}
+
+    def instantiate_for_scope(self, scope: Scope) -> LeafModule:
+        """Create a fresh, untrained leaf of the same type and configuration over a sub-scope.
+
+        Fixed (non-learnable) constructor arguments such as the number of categories or the
+        number of trials are carried over from this leaf, restricted to the features in ``scope``.
+        Learnable parameters are re-initialized, and ``parameter_fn`` is not carried over.
+        Structure learners use this to turn a leaf template into leaves over scope partitions.
+
+        Args:
+            scope: Non-empty scope whose query variables are a subset of this leaf's scope.
+
+        Returns:
+            New leaf of the same class over ``scope``.
+
+        Raises:
+            InvalidParameterError: If ``scope`` is empty or not a subset of this leaf's scope.
+        """
+        if len(scope.query) == 0:
+            raise InvalidParameterError(f"Cannot instantiate {self.__class__.__name__} for an empty scope.")
+        missing = [q for q in scope.query if q not in self.scope.query]
+        if missing:
+            raise InvalidParameterError(
+                f"Scope {tuple(scope.query)} is not a subset of the scope {tuple(self.scope.query)} "
+                f"of {self.__class__.__name__}; missing variables: {missing}."
+            )
+        feature_indices = [self.scope.query.index(q) for q in scope.query]
+        return self.__class__(scope=scope, **self._constructor_kwargs(feature_indices))
+
+    def _constructor_kwargs(self, feature_indices: list[int]) -> dict[str, Any]:
+        """Return the fixed constructor arguments of this leaf, restricted to the given features.
+
+        Subclasses with additional fixed constructor arguments (e.g. ``K`` or ``total_count``)
+        extend the returned dictionary. Per-feature tensors must be indexed with
+        ``feature_indices`` along their first (feature) dimension.
+
+        Args:
+            feature_indices: Indices into this leaf's features (positions in ``self.scope.query``).
+
+        Returns:
+            Keyword arguments for this leaf's constructor, excluding ``scope``.
+        """
+        del feature_indices
+        return {
+            "out_channels": self.out_shape.channels,
+            "num_repetitions": self.out_shape.repetitions,
+            "validate_args": self._validate_args,
+        }
 
     def _mle_update_statistics(self, data: Tensor, weights: Tensor, bias_correction: bool) -> None:
         """Compute and set MLE parameter estimates.

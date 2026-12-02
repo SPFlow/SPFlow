@@ -14,6 +14,7 @@ Supports:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 from einops import rearrange, repeat
@@ -218,6 +219,13 @@ class CLTree(LeafModule):
 
     def params(self) -> dict[str, Tensor]:
         return {"log_cpt": self.log_cpt}
+
+    def _constructor_kwargs(self, feature_indices: list[int]) -> dict[str, Any]:
+        """Return fixed constructor arguments, restricted to ``feature_indices``.
+
+        See :meth:`LeafModule._constructor_kwargs`.
+        """
+        return {**super()._constructor_kwargs(feature_indices), "K": self.K, "alpha": self.alpha}
 
     def _compute_parameter_estimates(
         self, data: Tensor, weights: Tensor, bias_correction: bool

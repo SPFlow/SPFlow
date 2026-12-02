@@ -1,3 +1,5 @@
+from typing import Any
+
 import torch
 from einops import rearrange
 from torch import Tensor
@@ -365,6 +367,18 @@ class Hypergeometric(LeafModule):
     def params(self) -> dict[str, Tensor]:
         """Returns distribution parameters."""
         return {"K": self.K, "N": self.N, "n": self.n}
+
+    def _constructor_kwargs(self, feature_indices: list[int]) -> dict[str, Any]:
+        """Return fixed constructor arguments, restricted to ``feature_indices``.
+
+        See :meth:`LeafModule._constructor_kwargs`.
+        """
+        return {
+            **super()._constructor_kwargs(feature_indices),
+            "K": self.K[feature_indices].detach().clone(),
+            "N": self.N[feature_indices].detach().clone(),
+            "n": self.n[feature_indices].detach().clone(),
+        }
 
     def _compute_parameter_estimates(
         self, data: Tensor, weights: Tensor, bias_correction: bool

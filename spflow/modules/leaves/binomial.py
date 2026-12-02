@@ -1,4 +1,5 @@
 from enum import Enum
+from typing import Any
 
 import torch
 from torch import Tensor, nn
@@ -136,6 +137,17 @@ class Binomial(LeafModule):
     def params(self) -> dict[str, Tensor]:
         """Returns distribution parameters."""
         return {"total_count": self.total_count, "logits": self.logits}
+
+    def _constructor_kwargs(self, feature_indices: list[int]) -> dict[str, Any]:
+        """Return fixed constructor arguments, restricted to ``feature_indices``.
+
+        See :meth:`LeafModule._constructor_kwargs`.
+        """
+        return {
+            **super()._constructor_kwargs(feature_indices),
+            "total_count": self.total_count[feature_indices].detach().clone(),
+            "differentiable_sampling_method": self.differentiable_sampling_method,
+        }
 
     def _compute_parameter_estimates(
         self, data: Tensor, weights: Tensor, bias_correction: bool

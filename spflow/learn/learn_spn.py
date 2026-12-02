@@ -10,6 +10,7 @@ import torch
 from fast_pytorch_kmeans import KMeans
 from networkx import connected_components as ccnp, from_numpy_array
 
+from spflow.exceptions import InvalidParameterError
 from spflow.meta.data.scope import Scope
 from spflow.modules.module import Module
 from spflow.modules.leaves.leaf import LeafModule
@@ -217,6 +218,7 @@ def learn_spn(
 
     Raises:
         ValueError: If arguments are invalid or scopes are not disjoint.
+        InvalidParameterError: If a leaf template has more than one repetition.
     """
     if scope is None:
         if isinstance(leaf_modules, list):
@@ -230,7 +232,17 @@ def learn_spn(
                 scope = leaf_modules[0].scope
         else:
             scope = leaf_modules.scope
-            leaf_modules = [leaf_modules]
+
+    if isinstance(leaf_modules, LeafModule):
+        leaf_modules = [leaf_modules]
+
+    # Learned sum weights assume a single repetition, so templates must not carry more.
+    for leaf_module in leaf_modules:
+        if leaf_module.out_shape.repetitions != 1:
+            raise InvalidParameterError(
+                f"LearnSPN requires leaf templates with num_repetitions=1, but "
+                f"{leaf_module.__class__.__name__} has {leaf_module.out_shape.repetitions}."
+            )
 
     # Verify that all indices in scope are valid for the data
     # if len(scope.query) > 0 and max(scope.query) >= data.shape[1]:
@@ -287,9 +299,7 @@ def learn_spn(
             leaf_scope = set(leaf_module.scope.query)
             scope_inter = s.intersection(leaf_scope)
             if len(scope_inter) > 0:
-                leaf_layer = leaf_module.__class__(
-                    scope=Scope(sorted(scope_inter)), out_channels=leaf_module.out_shape.channels
-                ).to(data.device)
+                leaf_layer = leaf_module.instantiate_for_scope(Scope(sorted(scope_inter))).to(data.device)
                 # estimate leaves node parameters from data
                 leaf_layer.maximum_likelihood_estimation(data)
 

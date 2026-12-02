@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Fixed sum weights possibly becoming NaN during EM-based optimization
+- Fixed `learn_spn` and `learn_prometheus` dropping leaf hyperparameters when instantiating leaf templates on scope partitions (e.g. Categorical `K`, Binomial `total_count`, Uniform bounds), which made them fail for any leaf with required constructor arguments. Leaf templates with more than one repetition are now rejected explicitly instead of being reduced to one. Added `LeafModule.instantiate_for_scope` for creating an untrained leaf with the same configuration over a sub-scope.
 
 ## [1.1.0] - 2026-03-08
 

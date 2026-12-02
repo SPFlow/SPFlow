@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 from einops import rearrange, repeat
 from torch import Tensor, nn
@@ -295,6 +297,17 @@ class Histogram(LeafModule):
 
     def params(self) -> dict[str, Tensor]:
         return {"logits": self.logits}
+
+    def _constructor_kwargs(self, feature_indices: list[int]) -> dict[str, Any]:
+        """Return fixed constructor arguments, restricted to ``feature_indices``.
+
+        See :meth:`LeafModule._constructor_kwargs`.
+        """
+        return {
+            **super()._constructor_kwargs(feature_indices),
+            "bin_edges": self.bin_edges.detach().clone(),
+            "min_prob": self._min_prob,
+        }
 
     def _compute_parameter_estimates(
         self, data: Tensor, weights: Tensor, bias_correction: bool

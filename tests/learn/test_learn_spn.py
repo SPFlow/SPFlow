@@ -5,10 +5,11 @@ import pytest
 import numpy as np
 import torch
 
+from spflow.exceptions import InvalidParameterError
 from spflow.learn import learn_spn
 from spflow.learn.learn_spn import cluster_by_kmeans, partition_by_rdc, prune_sums
 from spflow.meta import Scope
-from spflow.modules.leaves import Normal
+from spflow.modules.leaves import Binomial, Categorical, Normal
 from spflow.modules.module import Module
 from spflow.modules.ops.cat import Cat
 from spflow.modules.products import Product
@@ -357,3 +358,65 @@ def test_prune_sums_descends_into_product_with_non_cat_input():
     prune_sums(product)
 
     assert isinstance(product.inputs, Sum)
+
+
+def _learn_spn_cluster_root_then_factorize(data: torch.Tensor, template) -> Module:
+    """Run LearnSPN with deterministic stubs: one clustering step at the root, then full factorization.
+
+    This exercises both the sum (clustering) path and leaf creation on sub-scopes without depending
+    on k-Means or RDC randomness.
+    """
+    n_samples = data.shape[0]
+
+    def partition(slice_data: torch.Tensor) -> torch.Tensor:
+        if slice_data.shape[0] == n_samples:
+            return torch.zeros(slice_data.shape[1], dtype=torch.int)
+        return torch.arange(slice_data.shape[1], dtype=torch.int)
+
+    def cluster_by_row_parity(slice_data: torch.Tensor) -> torch.Tensor:
+        return torch.arange(slice_data.shape[0]) % 2
+
+    return learn_spn(
+        data,
+        leaf_modules=template,
+        clustering_method=cluster_by_row_parity,
+        partitioning_method=partition,
+        min_instances_slice=2,
+    )
+
+
+def test_learn_spn_categorical_leaves_keep_template_k():
+    # Data only contains categories 0..3, so K=5 can only come from the template.
+    data = torch.randint(0, 4, (40, 3)).float()
+    template = Categorical(scope=Scope([0, 1, 2]), K=5)
+
+    model = _learn_spn_cluster_root_then_factorize(data, template)
+
+    assert isinstance(model, Sum)
+    learned_leaves = [m for m in model.modules() if isinstance(m, Categorical)]
+    assert len(learned_leaves) == 6  # 2 clusters x 3 univariate leaves
+    assert all(leaf.K == 5 for leaf in learned_leaves)
+    assert torch.isfinite(model.log_likelihood(data)).all()
+
+
+def test_learn_spn_binomial_leaves_keep_per_feature_total_count():
+    total_counts = torch.tensor([4.0, 6.0, 8.0])
+    data = torch.stack([torch.randint(0, int(n) + 1, (40,)) for n in total_counts], dim=1).float()
+    template = Binomial(scope=Scope([0, 1, 2]), total_count=total_counts.view(3, 1, 1))
+
+    model = _learn_spn_cluster_root_then_factorize(data, template)
+
+    learned_leaves = [m for m in model.modules() if isinstance(m, Binomial)]
+    assert len(learned_leaves) == 6
+    for leaf in learned_leaves:
+        expected = total_counts[list(leaf.scope.query)]
+        torch.testing.assert_close(leaf.total_count[:, 0, 0], expected)
+    assert torch.isfinite(model.log_likelihood(data)).all()
+
+
+def test_learn_spn_rejects_leaf_templates_with_multiple_repetitions():
+    data = _randn(16, 2)
+    template = Normal(scope=Scope([0, 1]), out_channels=1, num_repetitions=2)
+
+    with pytest.raises(InvalidParameterError, match="num_repetitions=1"):
+        learn_spn(data, leaf_modules=template)
