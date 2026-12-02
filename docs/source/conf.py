@@ -10,16 +10,18 @@ from pathlib import Path
 # Add the parent directory to the path so Sphinx can find the spflow package
 sys.path.insert(0, str(Path(__file__).parent.parent.parent.resolve()))
 
+from spflow import __version__  # noqa: E402  (needs the sys.path entry above)
+
 # Project information
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#project-information
 
 project = "SPFlow"
 copyright = "2025, SPFlow Contributors"
 author = "SPFlow Contributors"
-release = "1.1.0"
 
-# The full version, including alpha/beta/rc tags
-version = "1.1.0"
+# Read from the package so a release only bumps `spflow/__init__.py`.
+release = __version__
+version = __version__
 
 # -- General configuration ---------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#general-configuration

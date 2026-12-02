@@ -149,7 +149,7 @@ More examples can be found in the [Guides](https://spflow.github.io/guides/index
 
 ## Development Status
 
-SPFlow 1.1.0 builds on the PyTorch-based rewrite introduced in 1.0.0. The current release features:
+Since 1.0.0, SPFlow is built on a modular PyTorch-based rewrite. The current release features:
 
 - Modern PyTorch architecture for GPU acceleration
 - A Naive Bayes model in `spflow.zoo` for density estimation and classification
