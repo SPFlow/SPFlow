@@ -35,6 +35,7 @@ dependencies = [
     "einops>=0.8.2",
     "fast_pytorch_kmeans>=0.2.2",
     "psutil",  # Required by fast_pytorch_kmeans
+    "faiss-cpu>=1.16.0",
     "pydot>=4.0.0",
 ]
 dynamic = ["version"]

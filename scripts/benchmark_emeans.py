@@ -1,4 +1,4 @@
-"""Benchmark pure-PyTorch Emeans against fast_pytorch_kmeans locally."""
+"""Benchmark pure-PyTorch Emeans against fast_pytorch_kmeans and official Faiss Emeans."""
 
 from __future__ import annotations
 
@@ -9,9 +9,11 @@ import time
 from dataclasses import dataclass
 
 import torch
+from faiss.contrib.e_means import Emeans as FaissEmeans
 from fast_pytorch_kmeans import KMeans as FastPyTorchKMeans
 
-from spflow.utils.emeans import BatchLaw, Emeans
+from spflow.utils.emeans import BatchLaw
+from spflow.utils.emeans import Emeans as SPFlowEmeans
 
 
 @dataclass(frozen=True)
@@ -93,8 +95,10 @@ def _benchmark_method(
 
 
 def main() -> None:
-    """Run the Emeans vs fast_pytorch_kmeans benchmark suite."""
-    parser = argparse.ArgumentParser(description="Benchmark Emeans vs fast_pytorch_kmeans.")
+    """Run the 3-way FKM vs SPFlow Emeans vs official Faiss Emeans benchmark suite."""
+    parser = argparse.ArgumentParser(
+        description="Benchmark SPFlow Emeans vs fast_pytorch_kmeans and official Faiss Emeans."
+    )
     parser.add_argument("--device", type=str, default="cpu", choices=["cpu", "cuda", "mps"])
     parser.add_argument("--distribution", type=str, default="embeddings", choices=["embeddings", "mixture"])
     parser.add_argument("--nepochs", type=float, default=3.0)
@@ -110,15 +114,16 @@ def main() -> None:
 
     print(
         f"Benchmarking on device={device} (torch={torch.__version__}, threads={torch.get_num_threads()}) | "
-        f"dist={args.distribution} | Emeans(nepochs={args.nepochs}, batch_law={batch_law}) vs "
-        f"fast_pytorch_kmeans(max_iter={args.kmeans_max_iter})"
+        f"dist={args.distribution} | nepochs={args.nepochs}, batch_law={batch_law} | "
+        f"FKM max_iter={args.kmeans_max_iter}"
     )
     print()
     header = (
-        f"{'Workload':<15} {'Shape (N,D,K)':<18} "
-        f"{'FKM ms':>9} {'EM ms':>9} {'Speedup':>9} "
-        f"{'FKM MSE':>10} {'EM MSE':>10} {'MSE Ratio':>10} "
-        f"{'Active (FKM/EM)':>16} {'Recipe (B, steps)'}"
+        f"{'Workload':<15} {'Shape (N,D,K)':<17} "
+        f"{'FKM ms':>8} {'Our ms':>8} {'Faiss ms':>9} "
+        f"{'Our/FKM':>8} {'Our/Fss':>8} "
+        f"{'FKM MSE':>8} {'Our MSE':>8} {'Fss MSE':>8} "
+        f"{'Active (FKM/Our/Fss)'}"
     )
     print(header)
     print("-" * len(header))
@@ -139,10 +144,8 @@ def main() -> None:
             active = int(torch.unique(labels).numel())
             return mse, active
 
-        recipe_holder: dict[str, int] = {}
-
-        def run_emeans() -> tuple[float, int]:
-            em = Emeans(
+        def run_spflow_emeans() -> tuple[float, int]:
+            em = SPFlowEmeans(
                 d=wl.d,
                 k=wl.k,
                 nepochs=args.nepochs,
@@ -150,8 +153,20 @@ def main() -> None:
                 seed=args.seed,
             )
             centroids, labels = em.train(x)
-            recipe_holder["B"] = int(em.recipe["batch_size"])
-            recipe_holder["steps"] = int(em.recipe["total_steps"])
+            mse = _compute_mse(x, centroids, labels)
+            active = int(torch.unique(labels).numel())
+            return mse, active
+
+        def run_faiss_emeans() -> tuple[float, int]:
+            em = FaissEmeans(
+                d=wl.d,
+                k=wl.k,
+                nepochs=args.nepochs,
+                batch_law=batch_law,
+                seed=args.seed,
+                verbose=False,
+            )
+            centroids, labels = em.train(x)
             mse = _compute_mse(x, centroids, labels)
             active = int(torch.unique(labels).numel())
             return mse, active
@@ -159,21 +174,24 @@ def main() -> None:
         fkm_ms, fkm_mse, fkm_active = _benchmark_method(
             run_fkm, device=device, warmup=args.warmup, repeats=args.repeats
         )
-        em_ms, em_mse, em_active = _benchmark_method(
-            run_emeans, device=device, warmup=args.warmup, repeats=args.repeats
+        our_ms, our_mse, our_active = _benchmark_method(
+            run_spflow_emeans, device=device, warmup=args.warmup, repeats=args.repeats
+        )
+        fss_ms, fss_mse, fss_active = _benchmark_method(
+            run_faiss_emeans, device=device, warmup=args.warmup, repeats=args.repeats
         )
 
-        speedup = fkm_ms / em_ms if em_ms > 0 else float("inf")
-        mse_ratio = em_mse / fkm_mse if fkm_mse > 0 else float("nan")
+        speedup_vs_fkm = fkm_ms / our_ms if our_ms > 0 else float("inf")
+        speedup_vs_fss = fss_ms / our_ms if our_ms > 0 else float("inf")
         shape_str = f"({wl.n},{wl.d},{wl.k})"
-        active_str = f"{fkm_active}/{em_active} (/{wl.k})"
-        recipe_str = f"B={recipe_holder['B']}, steps={recipe_holder['steps']}"
+        active_str = f"{fkm_active}/{our_active}/{fss_active} (/{wl.k})"
 
         print(
-            f"{wl.name:<15} {shape_str:<18} "
-            f"{fkm_ms:>9.2f} {em_ms:>9.2f} {speedup:>8.2f}x "
-            f"{fkm_mse:>10.2f} {em_mse:>10.2f} {mse_ratio:>10.4f} "
-            f"{active_str:>16} {recipe_str}"
+            f"{wl.name:<15} {shape_str:<17} "
+            f"{fkm_ms:>8.2f} {our_ms:>8.2f} {fss_ms:>9.2f} "
+            f"{speedup_vs_fkm:>7.2f}x {speedup_vs_fss:>7.2f}x "
+            f"{fkm_mse:>8.2f} {our_mse:>8.2f} {fss_mse:>8.2f} "
+            f"{active_str}"
         )
 
 
