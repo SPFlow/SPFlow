@@ -7,7 +7,6 @@ from typing import Any
 
 import numpy as np
 import torch
-from fast_pytorch_kmeans import KMeans
 from networkx import connected_components as ccnp, from_numpy_array
 
 from spflow.exceptions import InvalidParameterError
@@ -17,6 +16,7 @@ from spflow.modules.leaves.leaf import LeafModule
 from spflow.modules.ops.cat import Cat
 from spflow.modules.products import Product
 from spflow.modules.sums import Sum
+from spflow.utils.emeans import Emeans
 from spflow.utils.rdc import rdc
 
 
@@ -141,7 +141,7 @@ def cluster_by_kmeans(
     n_clusters: int = 2,
     preprocessing: Callable | None = None,
 ) -> torch.Tensor:
-    """Performs clustering using k-Means.
+    """Performs clustering using e-means.
 
     Args:
         data: Two-dimensional Tensor containing the input data.
@@ -162,8 +162,8 @@ def cluster_by_kmeans(
     else:
         clustering_data = data
 
-    kmeans = KMeans(n_clusters=n_clusters, mode="euclidean", verbose=1)
-    data_labels = kmeans.fit_predict(clustering_data)
+    emeans = Emeans(k=n_clusters, verbose=0)
+    data_labels = emeans.fit_predict(clustering_data)
 
     return data_labels
 
@@ -175,7 +175,7 @@ def learn_spn(
     min_features_slice: int = 2,
     min_instances_slice: int = 100,
     scope=None,
-    clustering_method: str | Callable = "kmeans",
+    clustering_method: str | Callable = "emeans",
     partitioning_method: str | Callable = "rdc",
     clustering_args: dict[str, Any] | None = None,
     partitioning_args: dict[str, Any] | None = None,
@@ -196,8 +196,8 @@ def learn_spn(
             Defaults to 100.
         scope: Scope for the SPN. If None, inferred from leaf_modules.
         clustering_method: String or callable specifying the clustering method.
-            If 'kmeans', k-Means clustering is used. If a callable, it should accept
-            data and return cluster assignments.
+            If 'emeans' (default) or 'kmeans', SPFlow's e-means clustering is used.
+            If a callable, it should accept data and return cluster assignments.
         partitioning_method: String or callable specifying the partitioning method.
             If 'rdc', randomized dependence coefficients are used. If a callable, it
             should accept data and return partition assignments.
@@ -242,8 +242,7 @@ def learn_spn(
 
     # available off-the-shelf clustering methods provided by SPFlow
     if isinstance(clustering_method, str):
-        # Randomized Dependence Coefficients (RDCs)
-        if clustering_method == "kmeans":
+        if clustering_method in {"emeans", "kmeans"}:
             clustering_method = cluster_by_kmeans
         else:
             raise ValueError(f"Value '{clustering_method}' for partitioning method is invalid.")

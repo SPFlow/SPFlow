@@ -2,7 +2,7 @@
 
 This module provides a non-parametric density estimation approach that
 approximates data distributions using piecewise linear functions constructed
-from histograms. It uses K-means clustering to create multiple distributions
+from histograms. It uses e-means clustering to create multiple distributions
 per leaf.
 """
 
@@ -16,11 +16,12 @@ import torch
 from einops import rearrange, repeat
 from torch import Tensor, nn
 
-from spflow.exceptions import OptionalDependencyError, ShapeError, UnsupportedOperationError
+from spflow.exceptions import ShapeError, UnsupportedOperationError
 from spflow.meta.data.scope import Scope
 from spflow.modules.leaves.leaf import LeafModule
 from spflow.utils.cache import Cache
 from spflow.utils.domain import DataType, Domain
+from spflow.utils.emeans import Emeans
 from spflow.utils.histogram import get_bin_edges_torch
 from spflow.utils.sampling_context import SamplingContext
 
@@ -163,7 +164,9 @@ class PiecewiseLinearDist:
                         flat_idx += 1
 
         max_points = max(int(x.shape[0]) for x in flat_xs)
-        xs_padded = torch.full((self._num_distributions, max_points), float("inf"), device=device, dtype=dtype)
+        xs_padded = torch.full(
+            (self._num_distributions, max_points), float("inf"), device=device, dtype=dtype
+        )
         ys_padded = torch.zeros((self._num_distributions, max_points), device=device, dtype=dtype)
         lengths = torch.empty((self._num_distributions,), device=device, dtype=torch.long)
 
@@ -241,9 +244,9 @@ class PiecewiseLinearDist:
 
     def _reshape_flat(self, values: Tensor) -> Tensor:
         """Reshape flat distribution order [F, C, R, L] into [C, F, L, R]."""
-        return values.view(self.num_features, self.num_channels, self.num_repetitions, self.num_leaves).permute(
-            1, 0, 3, 2
-        )
+        return values.view(
+            self.num_features, self.num_channels, self.num_repetitions, self.num_leaves
+        ).permute(1, 0, 3, 2)
 
     def _reshape_flat_with_batch(self, values: Tensor) -> Tensor:
         """Reshape flat distribution order [N, F, C, R, L] into [N, C, F, L, R]."""
@@ -370,9 +373,9 @@ class PiecewiseLinearDist:
         flat_queries = x[:, self._flat_channel_indices, self._flat_feature_indices]
         query_matrix = flat_queries.transpose(0, 1).contiguous()
         indices = torch.searchsorted(self._xs_padded, query_matrix, right=False)
-        probs_flat = self._interp_slopes.gather(dim=1, index=indices) * query_matrix + self._interp_offsets.gather(
+        probs_flat = self._interp_slopes.gather(
             dim=1, index=indices
-        )
+        ) * query_matrix + self._interp_offsets.gather(dim=1, index=indices)
         probs_flat = probs_flat.clamp(min=0.0).transpose(0, 1)
         logprobs = torch.log(probs_flat + 1e-10)
         logprobs = torch.clamp(logprobs, min=-300.0)
@@ -500,7 +503,7 @@ class PiecewiseLinear(LeafModule):
     def initialize(self, data: Tensor, domains: List[Domain]) -> None:
         """Initialize the piecewise linear distribution with data.
 
-        Uses K-means clustering to create multiple distributions per leaf,
+        Uses e-means clustering to create multiple distributions per leaf,
         then constructs histograms and approximates them with piecewise
         linear functions.
 
@@ -512,14 +515,6 @@ class PiecewiseLinear(LeafModule):
         Raises:
             ValueError: If data shape doesn't match scope.
         """
-        try:
-            from fast_pytorch_kmeans import KMeans
-        except ImportError as e:
-            raise OptionalDependencyError(
-                "fast_pytorch_kmeans required for PiecewiseLinear. "
-                "Install with: pip install fast-pytorch-kmeans"
-            ) from e
-
         logger.info(f"Initializing PiecewiseLinear with data shape {data.shape}")
 
         # Validate input
@@ -544,9 +539,8 @@ class PiecewiseLinear(LeafModule):
 
             # Cluster data into num_leaves clusters
             if num_leaves > 1:
-                kmeans = KMeans(n_clusters=num_leaves, mode="euclidean", verbose=0, init_method="random")
-                kmeans.fit(data.float())
-                cluster_idxs = kmeans.max_sim(a=data.float(), b=kmeans.centroids)[1]
+                emeans = Emeans(d=num_features, k=num_leaves, verbose=0)
+                cluster_idxs = emeans.fit_predict(data.float())
             else:
                 cluster_idxs = torch.zeros(data.shape[0], dtype=torch.long, device=device)
 

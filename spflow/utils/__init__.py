@@ -20,6 +20,7 @@ from spflow.utils.debug import (
     trace_value,
 )
 from spflow.utils.domain import DataType, Domain
+from spflow.utils.emeans import Emeans, cluster_by_emeans, compute_emeans_recipe
 from spflow.utils.histogram import get_bin_edges_torch
 from spflow.utils.range_inference import log_likelihood_interval
 from spflow.utils.replace import replace
@@ -28,6 +29,9 @@ __all__ = [
     "replace",
     "DataType",
     "Domain",
+    "Emeans",
+    "cluster_by_emeans",
+    "compute_emeans_recipe",
     "get_bin_edges_torch",
     "log_likelihood_interval",
     "configure_trace",

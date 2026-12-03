@@ -90,17 +90,16 @@ def test_cluster_by_kmeans_uses_preprocessing(monkeypatch):
     data = _randn(12, 3)
     seen: dict[str, torch.Tensor] = {}
 
-    class _DummyKMeans:
-        def __init__(self, n_clusters: int, mode: str, verbose: int):
-            assert n_clusters == 3
-            assert mode == "euclidean"
+    class _DummyEmeans:
+        def __init__(self, k: int, verbose: int):
+            assert k == 3
             assert verbose == 0
 
         def fit_predict(self, x: torch.Tensor) -> torch.Tensor:
             seen["x"] = x
             return torch.zeros((x.shape[0],), dtype=torch.long, device=x.device)
 
-    monkeypatch.setattr("spflow.learn.prometheus.KMeans", _DummyKMeans)
+    monkeypatch.setattr("spflow.learn.prometheus.Emeans", _DummyEmeans)
     labels = _cluster_by_kmeans(data, n_clusters=3, preprocessing=lambda x: x + 1.0)
 
     assert torch.all(labels == 0)
@@ -112,17 +111,16 @@ def test_cluster_by_kmeans_without_preprocessing(monkeypatch):
     data = _randn(9, 2)
     seen: dict[str, torch.Tensor] = {}
 
-    class _DummyKMeans:
-        def __init__(self, n_clusters: int, mode: str, verbose: int):
-            assert n_clusters == 2
-            assert mode == "euclidean"
+    class _DummyEmeans:
+        def __init__(self, k: int, verbose: int):
+            assert k == 2
             assert verbose == 0
 
         def fit_predict(self, x: torch.Tensor) -> torch.Tensor:
             seen["x"] = x
             return torch.ones((x.shape[0],), dtype=torch.long, device=x.device)
 
-    monkeypatch.setattr("spflow.learn.prometheus.KMeans", _DummyKMeans)
+    monkeypatch.setattr("spflow.learn.prometheus.Emeans", _DummyEmeans)
     labels = _cluster_by_kmeans(data, n_clusters=2)
 
     assert torch.all(labels == 1)

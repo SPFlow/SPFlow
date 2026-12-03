@@ -193,20 +193,20 @@ def test_partition_by_rdc_applies_preprocessing_and_restores_dtype():
 def test_cluster_by_kmeans_applies_preprocessing(monkeypatch):
     seen = {}
 
-    class DummyKMeans:
-        def __init__(self, n_clusters, mode, verbose):
-            seen["args"] = (n_clusters, mode, verbose)
+    class DummyEmeans:
+        def __init__(self, k, verbose):
+            seen["args"] = (k, verbose)
 
         def fit_predict(self, data):
             seen["data"] = data
             return torch.zeros(data.shape[0], dtype=torch.int64)
 
-    monkeypatch.setattr(learn_spn_module, "KMeans", DummyKMeans)
+    monkeypatch.setattr(learn_spn_module, "Emeans", DummyEmeans)
 
     data = _randn(9, 2)
     labels = cluster_by_kmeans(data, n_clusters=3, preprocessing=lambda x: x + 1.0)
 
-    assert seen["args"] == (3, "euclidean", 1)
+    assert seen["args"] == (3, 0)
     assert torch.equal(seen["data"], data + 1.0)
     assert labels.shape == (data.shape[0],)
 

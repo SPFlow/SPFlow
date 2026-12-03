@@ -25,7 +25,6 @@ from typing import Any
 import numpy as np
 import networkx as nx
 import torch
-from fast_pytorch_kmeans import KMeans
 from networkx import connected_components, from_numpy_array, maximum_spanning_tree
 
 from spflow.exceptions import InvalidParameterError, InvalidTypeError, UnsupportedOperationError
@@ -35,6 +34,7 @@ from spflow.modules.leaves.leaf import LeafModule
 from spflow.modules.ops.cat import Cat
 from spflow.modules.products import Product
 from spflow.modules.sums import Sum
+from spflow.utils.emeans import Emeans
 from spflow.utils.rdc import rdc
 
 
@@ -60,7 +60,7 @@ def _cluster_by_kmeans(
     n_clusters: int = 2,
     preprocessing: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """Cluster rows using k-means.
+    """Cluster rows using e-means.
 
     Args:
         data: 2D tensor (batch, features).
@@ -75,8 +75,8 @@ def _cluster_by_kmeans(
     else:
         clustering_data = data
 
-    kmeans = KMeans(n_clusters=n_clusters, mode="euclidean", verbose=0)
-    return kmeans.fit_predict(clustering_data)
+    emeans = Emeans(k=n_clusters, verbose=0)
+    return emeans.fit_predict(clustering_data)
 
 
 def _affinity_corr(data: torch.Tensor) -> torch.Tensor:
@@ -469,7 +469,7 @@ def learn_prometheus(
     min_instances_slice: int = 100,
     scope: Scope | None = None,
     n_clusters: int = 2,
-    clustering_method: str | Callable[..., torch.Tensor] = "kmeans",
+    clustering_method: str | Callable[..., torch.Tensor] = "emeans",
     similarity: str | Callable[[torch.Tensor], torch.Tensor] = "corr",
     affinity_mode: str = "full",
     sampling_per_var: int | None = None,
@@ -487,7 +487,8 @@ def learn_prometheus(
         min_instances_slice: Stop recursion when fewer than this many samples at a node.
         scope: Scope to learn over. If None, inferred from leaf_modules.
         n_clusters: Number of instance clusters per recursion node (default 2).
-        clustering_method: "kmeans" or a callable. Callable must accept `(scoped_data, n_clusters=...)`.
+        clustering_method: "emeans" (default), "kmeans" (alias for e-means), or a callable.
+            Callable must accept `(scoped_data, n_clusters=...)`.
         similarity: "corr", "rdc", or a callable mapping `(scoped_cluster_data) -> affinity(d,d)`.
         affinity_mode: "full" (default) or "sampled" for the scalable approximation.
             Sampled mode supports only "corr" or "rdc" similarities.
@@ -555,7 +556,7 @@ def learn_prometheus(
         raise InvalidParameterError(f"'sampling_per_var' must be >= 1, got {sampling_per_var}.")
 
     if isinstance(clustering_method, str):
-        if clustering_method != "kmeans":
+        if clustering_method not in {"emeans", "kmeans"}:
             raise InvalidParameterError(f"Unknown clustering_method '{clustering_method}'.")
         clustering_fn: Callable[..., torch.Tensor] = _cluster_by_kmeans
     else:

@@ -1,14 +1,11 @@
 """Tests for PiecewiseLinear leaf distribution module."""
 
-import builtins
-import sys
-import types
-
 import pytest
 import torch
 
-from spflow.exceptions import OptionalDependencyError, UnsupportedOperationError
+from spflow.exceptions import UnsupportedOperationError
 from spflow.meta.data import Scope
+import spflow.modules.leaves.piecewise_linear as piecewise_linear_module
 from spflow.modules.leaves.piecewise_linear import (
     PiecewiseLinear,
     PiecewiseLinearDist,
@@ -158,21 +155,6 @@ class TestPiecewiseLinearInitialization:
         """Test torch distribution class property."""
         leaf = PiecewiseLinear(scope=Scope([0]))
         assert leaf._torch_distribution_class is None
-
-    def test_initialize_import_error_raises_optional_dependency_error(self, monkeypatch):
-        """Test OptionalDependencyError branch when k-means dependency is missing."""
-        real_import = builtins.__import__
-
-        def _raising_import(name, *args, **kwargs):
-            if name == "fast_pytorch_kmeans":
-                raise ImportError("missing")
-            return real_import(name, *args, **kwargs)
-
-        monkeypatch.setattr(builtins, "__import__", _raising_import)
-
-        leaf = PiecewiseLinear(scope=Scope([0]))
-        with pytest.raises(OptionalDependencyError):
-            leaf.initialize(_randn(10, 1), [Domain.continuous_inf_support()])
 
     def test_sample_rejects_differentiable_routing(self):
         leaf = PiecewiseLinear(scope=Scope([0]), out_channels=1, num_repetitions=1)
@@ -499,31 +481,26 @@ class TestPiecewiseLinearParamsAndMode:
 
 
 class TestPiecewiseLinearInitializeBranches:
-    """Test additional initialize branch coverage with deterministic fake KMeans."""
+    """Test additional initialize branch coverage with deterministic fake Emeans."""
 
     @staticmethod
-    def _install_fake_kmeans(monkeypatch, assignments):
-        """Install a fake fast_pytorch_kmeans module with deterministic assignments."""
+    def _install_fake_emeans(monkeypatch, assignments):
+        """Patch PiecewiseLinear's Emeans with deterministic assignments."""
 
-        class FakeKMeans:
-            def __init__(self, n_clusters, mode, verbose, init_method):
-                self.n_clusters = n_clusters
-                self.centroids = torch.zeros(n_clusters, 1)
+        class FakeEmeans:
+            def __init__(self, d, k, verbose):
+                self.d = d
+                self.k = k
+                self.verbose = verbose
 
-            def fit(self, data):
-                self.centroids = torch.zeros(self.n_clusters, data.shape[1], device=data.device)
-                return self
+            def fit_predict(self, data):
+                return torch.as_tensor(assignments, dtype=torch.long, device=data.device)
 
-            def max_sim(self, a, b):
-                idx = torch.as_tensor(assignments, dtype=torch.long, device=a.device)
-                return torch.zeros_like(idx, dtype=torch.float32), idx
-
-        fake_mod = types.SimpleNamespace(KMeans=FakeKMeans)
-        monkeypatch.setitem(sys.modules, "fast_pytorch_kmeans", fake_mod)
+        monkeypatch.setattr(piecewise_linear_module, "Emeans", FakeEmeans)
 
     def test_initialize_empty_cluster_discrete_uses_uniform(self, monkeypatch):
         """Test empty discrete cluster fallback densities."""
-        self._install_fake_kmeans(monkeypatch, assignments=[0, 0, 0, 0])
+        self._install_fake_emeans(monkeypatch, assignments=[0, 0, 0, 0])
 
         leaf = PiecewiseLinear(scope=Scope([0]), out_channels=2, num_repetitions=1)
         data = torch.tensor([[0.0], [1.0], [2.0], [1.0]])
@@ -535,7 +512,7 @@ class TestPiecewiseLinearInitializeBranches:
 
     def test_initialize_empty_cluster_continuous_and_alpha_smoothing(self, monkeypatch):
         """Test empty continuous cluster fallback + Laplace smoothing branch."""
-        self._install_fake_kmeans(monkeypatch, assignments=[0, 0, 0, 0, 0])
+        self._install_fake_emeans(monkeypatch, assignments=[0, 0, 0, 0, 0])
 
         leaf = PiecewiseLinear(scope=Scope([0]), out_channels=2, num_repetitions=1, alpha=0.5)
         data = torch.tensor([[0.0], [0.2], [0.4], [0.6], [0.8]])
@@ -547,7 +524,7 @@ class TestPiecewiseLinearInitializeBranches:
 
     def test_initialize_unknown_data_type_raises(self, monkeypatch):
         """Test error for unknown data type in histogram construction."""
-        self._install_fake_kmeans(monkeypatch, assignments=[0, 0, 0])
+        self._install_fake_emeans(monkeypatch, assignments=[0, 0, 0])
 
         class _InvalidDomain:
             data_type = "invalid"
@@ -561,7 +538,7 @@ class TestPiecewiseLinearInitializeBranches:
 
     def test_initialize_tail_break_unknown_type_raises(self, monkeypatch):
         """Test tail-break error branch with changing data type value."""
-        self._install_fake_kmeans(monkeypatch, assignments=[0, 0, 0])
+        self._install_fake_emeans(monkeypatch, assignments=[0, 0, 0])
 
         class _FlakyDomain:
             min = 0.0
