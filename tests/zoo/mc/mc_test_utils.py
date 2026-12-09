@@ -10,6 +10,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Literal
 
+import pytest
 import torch
 from scipy import optimize, special
 from torch import Tensor
@@ -74,23 +75,11 @@ def product_rule(key: str):
     }[key]()
 
 
-def assert_pvalues_close(
-    actual: Tensor,
-    expected: Any,
-    *,
-    rtol: float,
-    exact_zero_one: bool = False,
-) -> None:
-    """Compare p-values with a purely relative tolerance.
+def assert_pvalues_close(actual: Tensor, expected: Any, *, rtol: float, exact_zero_one: bool = False) -> None:
+    """Compare p-values with a purely relative tolerance (many expected values are far below 1e-10).
 
-    Many expected values are far below 1e-10, so an absolute tolerance would accept everything.
-
-    Args:
-        actual: Computed p-values.
-        expected: Expected p-values (tensor or nested lists; ``None`` becomes NaN).
-        rtol: Relative tolerance.
-        exact_zero_one: If ``True``, expected values that are exactly 0 or exactly 1 must be matched
-            exactly. Use it for comparisons against fixture values only.
+    ``expected`` may be nested lists with ``None`` for NaN. With ``exact_zero_one``, expected values of
+    exactly 0 or 1 must be matched exactly; use it for fixture values only.
     """
     if not isinstance(expected, Tensor):
         expected = nan_tensor(expected)
@@ -99,6 +88,23 @@ def assert_pvalues_close(
         exact = (expected == 0.0) | (expected == 1.0)
         assert torch.equal(actual[exact], expected[exact])
     torch.testing.assert_close(actual, expected, rtol=rtol, atol=0.0, equal_nan=True)
+
+
+@contextmanager
+def collect_failures(failures: list[str], label: str) -> Iterator[None]:
+    """Record a failed check under ``label`` and go on, so that one test can name every failing case.
+
+    Catches failed assertions and failed ``pytest.raises``; any other exception still ends the test.
+    """
+    try:
+        yield
+    except (AssertionError, pytest.fail.Exception) as error:
+        failures.append(f"{label}: {error}")
+
+
+def assert_no_failures(failures: list[str]) -> None:
+    """Fail once if any case failed, with one line per failing case."""
+    assert not failures, f"{len(failures)} case(s) failed:\n" + "\n".join(failures)
 
 
 @contextmanager
@@ -112,25 +118,12 @@ def default_dtype(dtype: torch.dtype) -> Iterator[None]:
         torch.set_default_dtype(previous)
 
 
-# ----------------------------------------------------------------------------------------------------------
-# The circuit of the fixture section ``circuit``
-# ----------------------------------------------------------------------------------------------------------
-
-
 def build_fixture_circuit(structure: dict[str, Any] | None = None) -> Module:
-    """Build the SPFlow circuit that a JSON ``structure`` of the fixture section ``circuit`` describes.
+    """Build the circuit of a JSON ``structure`` of the fixture section ``circuit`` (default: the fixture's).
 
-    Every parameter is an explicit ``float64`` tensor: a model that is built in ``float32`` and cast
-    afterwards carries the rounding of its parameters into the p-values.
-
-    Args:
-        structure: Nested dictionaries with the node types ``"gaussian"`` (keys ``scope``, ``mean``,
-            ``stdev``), ``"product"`` (key ``children``) and ``"sum"`` (keys ``weights``, ``children``).
-            ``None`` selects the structure of the fixture.
-
-    Returns:
-        The root module: ``Normal`` leaves with one node each, ``Product`` and ``Sum`` over the list of
-        their children.
+    Nodes are ``"gaussian"`` (``scope``, ``mean``, ``stdev``), ``"product"`` (``children``) and ``"sum"``
+    (``weights``, ``children``). Parameters are explicit ``float64`` tensors: a model built in ``float32``
+    and cast afterwards would carry the rounding of its parameters into the p-values.
     """
     if structure is None:
         structure = load_fixture()["circuit"]["structure"]
@@ -149,13 +142,8 @@ def build_fixture_circuit(structure: dict[str, Any] | None = None) -> Module:
     raise ValueError(f"Unknown node type '{kind}' in the structure of a fixture circuit.")
 
 
-# ----------------------------------------------------------------------------------------------------------
-# Plain-python reference of the pass over such a structure
-#
-# It uses math, fractions and scipy only. It must stay independent of spflow.zoo.mc.combination,
-# spflow.zoo.mc.constants and spflow.zoo.mc.inference, because it is the oracle for them. The formulas
-# are those of the reference implementation that produced the fixture file.
-# ----------------------------------------------------------------------------------------------------------
+# Plain-python reference of the pass, the oracle for spflow.zoo.mc: math, fractions and scipy only, with the
+# formulas of the research code that produced the fixture file.
 
 # Lower limit of a leaf p-value, and of an input of the logarithm and of the reciprocal in the rules.
 REFERENCE_FLOOR = 1e-300
@@ -247,12 +235,7 @@ REFERENCE_PRODUCT_RULES: dict[str, Callable[[list[float]], float]] = {
 
 
 def reference_product_rule(key: str, p: Sequence[float]) -> float:
-    """Merge the p-values of the observed children of one product node, without clipping.
-
-    Args:
-        key: Fixture key of the product rule, one of ``PRODUCT_RULE_KEYS``.
-        p: P-values of the observed children; at least one. A single one is returned unchanged.
-    """
+    """Merge the p-values of the observed children (at least one) of a product node, without clipping."""
     values = [float(value) for value in p]
     if len(values) == 1:
         return values[0]
@@ -282,13 +265,7 @@ REFERENCE_SUM_RULES: dict[str, Callable[[list[float], list[float]], float]] = {
 
 
 def reference_sum_rule(key: str, p: Sequence[float], weights: Sequence[float]) -> float:
-    """Merge the p-values of all children of one sum node, without clipping.
-
-    Args:
-        key: Fixture key of the sum rule, one of ``SUM_RULE_KEYS``.
-        p: P-values of the children.
-        weights: Positive weights of the children; they are normalized here.
-    """
+    """Merge the p-values of all children of a sum node with its (unnormalized) weights, without clipping."""
     total = math.fsum(weights)
     return REFERENCE_SUM_RULES[key]([float(value) for value in p], [weight / total for weight in weights])
 
@@ -310,30 +287,14 @@ def reference_circuit_pvalue(
     product_key: str,
     empty_product: Literal["missing", "one"],
 ) -> float:
-    """Compute the root p-value of one row by a recursion over the JSON ``structure`` of a circuit.
+    """Compute the root p-value of one row (``None`` or NaN marks a missing value) by recursion.
 
-    A leaf with a missing value is missing. A product node merges its observed children only, with their
-    number as ``k``, and returns a single observed child unchanged. A sum node is missing if all its
-    children are missing and merges all of them otherwise. Every inner node clips to ``[0, 1]`` and a
-    missing root gives 1.
-
-    Args:
-        structure: Circuit as in :func:`build_fixture_circuit`.
-        row: Values of the variables; ``None`` or NaN marks a missing value.
-        side: Test side of the leaves, ``"left"``, ``"right"`` or ``"both"``.
-        sum_key: Fixture key of the sum rule.
-        product_key: Fixture key of the product rule.
-        empty_product: What a product node without an observed child returns. ``"missing"`` is the
-            marginal semantics of ``spflow.zoo.mc``: the node is missing, so its parent does not count
-            it. ``"one"`` is the semantics of the research code that wrote the fixture: the node
-            returns 1 and its parent counts it as an observed child.
-
-    Returns:
-        The p-value of the root.
-
-    Raises:
-        ValueError: If ``empty_product`` or a node type is unknown, or if only some of the children of a
-            sum node are missing (the circuit is not smooth).
+    A leaf with a missing value is missing. A product node merges its observed children, with their number
+    as ``k``. A sum node is missing if all its children are and merges all of them otherwise; if only some
+    are missing, the circuit is not smooth and a ``ValueError`` is raised. Inner nodes clip to ``[0, 1]``
+    and a missing root gives 1. A product node without an observed child is missing for
+    ``empty_product="missing"`` (the marginal semantics of ``spflow.zoo.mc``); for ``"one"`` (the research
+    code that wrote the fixture) it returns 1 and its parent counts it as an observed child.
     """
     if empty_product not in ("missing", "one"):
         raise ValueError(f"empty_product must be 'missing' or 'one', got '{empty_product}'.")

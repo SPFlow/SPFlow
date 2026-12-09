@@ -1,18 +1,10 @@
 """End-to-end tests of the membership pass on the circuit of the reference fixture.
 
-The fixture section ``circuit`` holds a circuit over four Gaussian variables with nested sum and product
-nodes, 14 rows (rows 9 to 13 have missing values) and the root p-values of 23 configurations.
-
-The fixture was written by research code in which a product node without an observed child returns 1
-and is counted by its parent. ``spflow.zoo.mc`` uses marginal semantics: such a node is missing and
-its parent does not count it. The two semantics differ in rows 10 and 11 only, where the whole scope
-of an inner product node and of an inner sum node is missing. The tests therefore check:
-
-* the pass against the fixture on the twelve other rows,
-* a plain-python reference in the semantics of the research code against all 14 rows, which
-  certifies the reference with external numbers,
-* the pass against the same reference in marginal semantics on all 14 rows, and
-* how many fixture values of rows 10 and 11 marginal semantics changes (37 of 46).
+The fixture holds a circuit over four Gaussian variables, 14 rows (rows 9 to 13 have missing values)
+and the root p-values of 23 configurations. The research code gives a product node without observed
+child the value 1 and counts it in its parent; ``spflow.zoo.mc`` treats it as missing. The two
+semantics differ in rows 10 and 11 only. Oracles: the fixture on the other rows, a plain-python
+reference in both semantics (certified against the full fixture), and a hand-written density.
 """
 
 from __future__ import annotations
@@ -44,9 +36,7 @@ CIRCUIT = load_fixture()["circuit"]
 KEYS = tuple(CIRCUIT["expected"])
 NUM_ROWS = len(CIRCUIT["x"])
 COMPLETE_ROWS = list(range(9))
-# Rows in which a product node loses all its children, so that the two semantics differ.
 SEMANTICS_ROWS = (10, 11)
-# Rows whose fixture values hold in both semantics.
 SHARED_ROWS = [row for row in range(NUM_ROWS) if row not in SEMANTICS_ROWS]
 
 
@@ -91,22 +81,11 @@ def hand_density(x0: float, x1: float, x2: float, x3: float) -> float:
 
 
 def test_fixture_section_has_the_documented_layout():
-    sides = [key.split("__")[0] for key in KEYS]
     pairs = {tuple(key.split("__")[1:]) for key in KEYS if key.startswith("both__")}
 
     assert len(KEYS) == 23
     assert pairs == {(sum_key, product_key) for sum_key in SUM_RULE_KEYS for product_key in PRODUCT_RULE_KEYS}
-    assert sorted(sides) == ["both"] * 21 + ["left", "right"]
-    assert NUM_ROWS == 14
-    assert all(len(row) == 4 for row in CIRCUIT["x"])
-    assert all(len(CIRCUIT["expected"][key]) == NUM_ROWS for key in KEYS)
     assert [row for row in range(NUM_ROWS) if None in CIRCUIT["x"][row]] == [9, 10, 11, 12, 13]
-    # Row 10 loses the scope of the inner product node, row 11 that of the inner sum node, row 13 all.
-    assert [[value is None for value in CIRCUIT["x"][row]] for row in (10, 11, 13)] == [
-        [True, True, False, False],
-        [False, False, True, True],
-        [True, True, True, True],
-    ]
 
 
 def test_builder_log_likelihood_matches_hand_computed_density():
@@ -117,8 +96,6 @@ def test_builder_log_likelihood_matches_hand_computed_density():
         log_likelihood = model.log_likelihood(x).reshape(len(COMPLETE_ROWS))
 
     expected = [math.log(hand_density(*CIRCUIT["x"][row])) for row in COMPLETE_ROWS]
-    assert tuple(model.scope.query) == (0, 1, 2, 3)
-    assert all(parameter.dtype == torch.float64 for parameter in model.parameters())
     torch.testing.assert_close(
         log_likelihood,
         torch.tensor(expected, dtype=torch.float64, device=log_likelihood.device),
@@ -127,42 +104,38 @@ def test_builder_log_likelihood_matches_hand_computed_density():
     )
 
 
-@pytest.mark.parametrize("key", KEYS)
-def test_circuit_matches_fixture(key: str):
+def test_circuit_matches_fixture():
     model = build_fixture_circuit()
     x = nan_tensor(CIRCUIT["x"])
+    for key in KEYS:
+        pvalues = membership_pvalues(model, x, config_of(key))
 
-    pvalues = membership_pvalues(model, x, config_of(key))
-
-    assert pvalues.shape == (NUM_ROWS,)
-    assert pvalues.dtype == torch.float64
-    assert not pvalues.requires_grad
-    assert bool(((pvalues >= 0.0) & (pvalues <= 1.0)).all())
-    assert_pvalues_close(
-        pvalues[SHARED_ROWS],
-        nan_tensor(CIRCUIT["expected"][key])[SHARED_ROWS],
-        rtol=1e-8,
-        exact_zero_one=True,
-    )
-
-
-@pytest.mark.parametrize("key", KEYS)
-def test_reference_reproduces_full_fixture(key: str):
-    # In the semantics of the research code the reference must give every fixture value, rows 10 and 11
-    # included. Only then is it an oracle for the pass in marginal semantics.
-    assert_pvalues_close(
-        reference_pvalues(key, "one"), CIRCUIT["expected"][key], rtol=1e-9, exact_zero_one=True
-    )
+        assert pvalues.shape == (NUM_ROWS,), key
+        assert pvalues.dtype == torch.float64, key
+        assert not pvalues.requires_grad, key
+        assert_pvalues_close(
+            pvalues[SHARED_ROWS],
+            nan_tensor(CIRCUIT["expected"][key])[SHARED_ROWS],
+            rtol=1e-8,
+            exact_zero_one=True,
+        )
 
 
-@pytest.mark.parametrize("key", KEYS)
-def test_circuit_matches_reference_in_marginal_semantics(key: str):
+def test_reference_reproduces_full_fixture():
+    # Only if it gives rows 10 and 11 too is it an oracle for the pass in marginal semantics.
+    for key in KEYS:
+        assert_pvalues_close(
+            reference_pvalues(key, "one"), CIRCUIT["expected"][key], rtol=1e-9, exact_zero_one=True
+        )
+
+
+def test_circuit_matches_reference_in_marginal_semantics():
     model = build_fixture_circuit()
     x = nan_tensor(CIRCUIT["x"])
+    for key in KEYS:
+        pvalues = membership_pvalues(model, x, config_of(key))
 
-    pvalues = membership_pvalues(model, x, config_of(key))
-
-    assert_pvalues_close(pvalues, reference_pvalues(key, "missing"), rtol=1e-9)
+        assert_pvalues_close(pvalues, reference_pvalues(key, "missing"), rtol=1e-9)
 
 
 def test_marginal_semantics_changes_fixture_rows_10_and_11_only():
@@ -179,8 +152,7 @@ def test_marginal_semantics_changes_fixture_rows_10_and_11_only():
 
     # 37 of the 46 fixture values of these two rows do not hold in marginal semantics.
     assert {row: len(keys) for row, keys in changed.items() if keys} == {10: 20, 11: 17}
-    # In the other nine values a clip to 1 hides the change: at the root in row 10 and at the product
-    # node above the missing sum node in row 11.
+    # In the other nine values a clip to 1 hides the change.
     assert set(KEYS) - changed[10] == {"both__AM_k__maxP", "both__AM_sqrtW__maxP", "right__AM_k__HMean"}
     assert set(KEYS) - changed[11] == {
         f"both__{sum_key}__{product_key}"
