@@ -1,12 +1,10 @@
 """Node graph, node-wise reference and model zoo for the structure tests of Membership Circuits.
 
-The reference in this file does not know how a module indexes its inputs. It takes the node graph of
-a model from the core's own forward pass: the log-likelihood tensors of the inputs of a module are
-replaced by leaf variables of autograd, and the gradient of one output entry marks the input entries
-that this node reads. The membership p-values are then computed node by node in plain Python: the
-children of every node are collected from the graph, and the shipped combination rules are called on
-tensors that hold exactly the observed children of nodes, without masks. The rules and the leaf
-p-values have their own tests; this file is about the wiring.
+``extract_graph`` reads the node graph from the core's own log-likelihood: the input tensors of a module
+are replaced by autograd leaves, and the gradient of an output entry marks the input entries that this
+node reads (with its weight, for a sum). ``reference_pvalues`` then computes the p-values node by node
+in plain Python and calls the shipped rules on exactly the observed children of a node, without masks.
+``zoo_model`` builds the 31 models of the comparison, each with 16 test rows.
 """
 
 from __future__ import annotations
@@ -56,29 +54,21 @@ from spflow.zoo.mc.combination import SumNodeContext
 from spflow.zoo.mc.config import MembershipTestConfig
 from spflow.zoo.mc.leaves import leaf_pvalues
 from spflow.zoo.rat.rat_spn import RatSPN
-from tests.zoo.mc.mc_test_utils import default_dtype, load_fixture
+from tests.zoo.mc.mc_test_utils import build_fixture_circuit, default_dtype
 
 # A node is the entry (feature, channel, repetition) of the tensor of its module.
 Node = tuple[int, int, int]
 NodeKind = Literal["leaf", "product", "sum", "structural"]
 # Key under which the core's @cached decorator stores the result of Module.log_likelihood.
 _LL_KEY = "log_likelihood"
-# Value that the reference puts into missing entries before it asks for leaf p-values. It never reads
-# the p-value of such an entry. The pass uses another placeholder, so a leak on either side shows up.
+# The reference puts this value into missing entries and never reads their leaf p-values. The pass uses
+# another placeholder, so a leak on either side shows up.
 _PLACEHOLDER = 1.0
 
 
 @dataclass(frozen=True)
 class Edge:
-    """One input entry that a node reads.
-
-    Attributes:
-        position: Index of the input module in ``ModuleGraph.children``.
-        node: Entry of the tensor of that input module.
-        gradient: Derivative of the log-likelihood of the node with respect to the log-likelihood of
-            the input entry, at equal inputs: 1 for a product or a pass-through, the normalized
-            mixture weight for a sum.
-    """
+    """Entry ``node`` of the input module at ``position``; ``gradient`` is 1 or the normalized sum weight."""
 
     position: int
     node: Node
@@ -87,14 +77,7 @@ class Edge:
 
 @dataclass(frozen=True)
 class ModuleGraph:
-    """Nodes of one module and the input entries that each of them reads.
-
-    Attributes:
-        kind: Role of the nodes of the module in the reference.
-        shape: ``(features, channels, repetitions)`` of the real log-likelihood tensor of the module.
-        children: Modules whose log-likelihood tensors the module reads; empty for a leaf.
-        edges: Input entries of every node; empty for a leaf.
-    """
+    """Nodes of one module (``shape`` of its real tensor) and the input entries that every node reads."""
 
     kind: NodeKind
     shape: Node
@@ -114,29 +97,12 @@ Graph = dict[Module, ModuleGraph]
 
 
 def _nodes(shape: Node) -> list[Node]:
-    """Return all entries of a tensor with the shape ``(features, channels, repetitions)``."""
     features, channels, repetitions = shape
     return [(f, c, r) for f in range(features) for c in range(channels) for r in range(repetitions)]
 
 
-# --------------------------------------------------------------------------------------------------
-# Node graph from the core's forward pass
-# --------------------------------------------------------------------------------------------------
-
-
-def module_device(module: Module) -> torch.device:
-    """Return the device of the parameters (or buffers) of a module."""
-    for tensor in list(module.parameters()) + list(module.buffers()):
-        return tensor.device
-    return torch.device("cpu")
-
-
 def child_modules(module: Module) -> list[Module]:
-    """Return the modules whose log-likelihood tensors ``module`` reads.
-
-    A split module returns a list of tensors and is no node layer of its own: it is replaced by its
-    input, so that the gradient describes the slicing of the split module too.
-    """
+    """Return the modules whose log-likelihood tensors ``module`` reads; a split is replaced by its input."""
     if isinstance(module, RatSPN):
         return [module.root_node]
     inputs = module.inputs
@@ -145,7 +111,6 @@ def child_modules(module: Module) -> list[Module]:
 
 
 def _node_kind(module: Module) -> NodeKind:
-    """Return how the reference treats the nodes of a module."""
     if isinstance(module, LeafModule):
         return "leaf"
     if isinstance(module, (Sum, ElementwiseSum)):  # RepetitionMixingLayer is a Sum
@@ -157,18 +122,12 @@ def _node_kind(module: Module) -> NodeKind:
     raise AssertionError(f"The reference has no node rule for {type(module).__name__}.")
 
 
-def extract_graph(model: Module, num_columns: int) -> Graph:
-    """Extract the node graph of every module of a model from the core's log-likelihood.
-
-    Args:
-        model: Circuit.
-        num_columns: Number of data columns.
-
-    Returns:
-        The graph of every module that the log-likelihood of ``model`` evaluates.
-    """
-    # A row without observed values is in the support of every leaf, and only the shapes are needed.
-    probe = torch.full((1, num_columns), float("nan"), dtype=torch.float64, device=module_device(model))
+def _shapes(model: Module, num_columns: int) -> tuple[dict[Module, Node], Tensor]:
+    """Return the real tensor shape of every module below ``model`` and the probe row that gave them."""
+    # A row without observed values is in the support of every leaf.
+    probe = torch.full(
+        (1, num_columns), float("nan"), dtype=torch.float64, device=next(model.parameters()).device
+    )
     forward = Cache()
     with torch.no_grad():
         model.log_likelihood(probe, cache=forward)
@@ -178,7 +137,12 @@ def extract_graph(model: Module, num_columns: int) -> Graph:
         for module, result in forward[_LL_KEY].items()
         if isinstance(result, Tensor)
     }
+    return shapes, probe
 
+
+def extract_graph(model: Module, num_columns: int) -> Graph:
+    """Extract the node graph of every module that the log-likelihood of ``model`` evaluates."""
+    shapes, probe = _shapes(model, num_columns)
     graph: Graph = {}
 
     def visit(module: Module) -> None:
@@ -230,14 +194,10 @@ def _module_edges(
 
 
 def _check_edges(module: Module, kind: NodeKind, edges: dict[Node, tuple[Edge, ...]]) -> None:
-    """Assert that the gradients look as the kind of the module promises.
-
-    A product or pass-through node has the gradient 1 for each of its inputs. The gradients of a sum
-    node are its normalized weights. A weight of exactly zero would hide a child from the gradient,
-    so a sum module must not have one, and every node must show one child per weight.
-    """
+    """Assert that the gradients are those of the kind: 1 per input, or normalized weights for a sum."""
     name = type(module).__name__
     if kind == "sum":
+        # A weight of exactly zero would hide a child from the gradient.
         assert bool((module.weights > 0.0).all()), f"{name}: a weight is zero."
     for node, node_edges in edges.items():
         assert node_edges, f"{name}: node {node} reads no input entry."
@@ -252,10 +212,8 @@ def _check_edges(module: Module, kind: NodeKind, edges: dict[Node, tuple[Edge, .
         if kind == "structural":
             assert len(node_edges) == 1, f"{name}: node {node} reads {len(node_edges)} entries."
     if kind == "sum":
-        # The core broadcasts an input with a single entry along the mixed axis against all weights of
-        # that axis. The gradient then shows one input entry with the gradient 1 for several edges, and
-        # the reference would see one child where the pass counts one child per weight: such a module
-        # is out of the reach of this oracle.
+        # An input with a single entry along the mixed axis is broadcast against all weights: the
+        # gradient then shows one child where the pass counts one per weight, out of reach of this oracle.
         num_weights = module.logits.shape[module.sum_dim]
         fan_ins = {len(node_edges) for node_edges in edges.values()}
         message = (
@@ -296,10 +254,6 @@ def missing_nodes(graph: Graph, model: Module, data: Tensor) -> dict[tuple[Modul
     }
 
 
-# --------------------------------------------------------------------------------------------------
-# Node-wise reference
-# --------------------------------------------------------------------------------------------------
-
 # Value of one node for every row; None stands for a missing node.
 Values = list[float | None]
 
@@ -310,51 +264,6 @@ def _clip(value: float) -> float:
 
 def _tensor(values: Sequence) -> Tensor:
     return torch.tensor(values, dtype=torch.float64, device="cpu")
-
-
-def _merge_product_cases(cases: Sequence[Sequence[float]], config: MembershipTestConfig) -> list[float]:
-    """Return the p-values of product nodes from the p-values of their observed children.
-
-    Args:
-        cases: One entry per product node and row: the p-values of the observed children, at least one.
-        config: Test configuration.
-
-    Returns:
-        One p-value per case, clipped to ``[0, 1]``.
-    """
-    merged = [float("nan")] * len(cases)
-    by_count: dict[int, list[int]] = {}
-    for index, children in enumerate(cases):
-        by_count.setdefault(len(children), []).append(index)
-    for count, members in by_count.items():
-        if count == 1:
-            for index in members:
-                merged[index] = cases[index][0]
-            continue
-        # The cases with the same number of observed children share one call of the rule, on a tensor
-        # of shape (cases, k_obs) that holds exactly these children: no mask and no padding.
-        out = config.product_rule.combine(_tensor([cases[index] for index in members]))
-        for index, value in zip(members, out.tolist()):
-            merged[index] = _clip(value)
-    return merged
-
-
-def _merge_sum_cases(
-    cases: Sequence[Sequence[float]], weights: Sequence[Sequence[float]], config: MembershipTestConfig
-) -> list[float]:
-    """Return the p-values of sum nodes from the p-values of all their children.
-
-    Args:
-        cases: One entry per sum node and row: the p-values of all ``K`` children.
-        weights: The normalized weights of the node of each case.
-        config: Test configuration.
-
-    Returns:
-        One p-value per case, clipped to ``[0, 1]``.
-    """
-    context = SumNodeContext(num_children=len(cases[0]))
-    out = config.sum_rule.combine(_tensor(cases), weights=_tensor(weights), context=context)
-    return [_clip(value) for value in out.tolist()]
 
 
 def _leaf_values(
@@ -384,57 +293,48 @@ def _inner_values(
     num_rows: int,
     config: MembershipTestConfig,
 ) -> dict[Node, Values]:
-    """Return the p-values of the nodes of a sum, product or pass-through module from those of its inputs."""
+    """Return the p-values of the nodes of a sum, product or pass-through module from those of its inputs.
+
+    A node merges exactly its observed children in a row and is missing without any. The cases with the same
+    number of observed children share one call of the rule, on a tensor that holds exactly these children.
+    """
     if module_graph.kind == "structural":
         return {node: inputs[edges[0].position][edges[0].node] for node, edges in module_graph.edges.items()}
-
     result: dict[Node, Values] = {node: [None] * num_rows for node in module_graph.edges}
-    # One case per node and row in which the node is not missing.
-    slots: list[tuple[Node, int]] = []
-    cases: list[list[float]] = []
-    weights: list[list[float]] = []
+    # Number of observed children -> cases (node, row, their p-values, normalized weights of the node).
+    groups: dict[int, list[tuple[Node, int, list[float], list[float]]]] = {}
     for node, edges in module_graph.edges.items():
         children = [inputs[edge.position][edge.node] for edge in edges]
         # The gradients of a sum node are its weights; they sum to 1 up to rounding only.
         total = math.fsum(edge.gradient for edge in edges)
-        node_weights = [edge.gradient / total for edge in edges]
+        weights = [edge.gradient / total for edge in edges]
         for row in range(num_rows):
             observed = [child[row] for child in children if child[row] is not None]
             if not observed:
                 continue
             if module_graph.kind == "sum":
                 assert len(observed) == len(children), "The children of a sum node are not missing together."
-            slots.append((node, row))
-            cases.append(observed)
-            weights.append(node_weights)
-    if cases:
+            groups.setdefault(len(observed), []).append((node, row, observed, weights))
+    for count, cases in groups.items():
+        p = _tensor([case[2] for case in cases])
         if module_graph.kind == "sum":
-            merged = _merge_sum_cases(cases, weights, config)
-        else:
-            merged = _merge_product_cases(cases, config)
-        for (node, row), value in zip(slots, merged):
-            result[node][row] = value
+            weights = _tensor([case[3] for case in cases])
+            merged = config.sum_rule.combine(p, weights=weights, context=SumNodeContext(num_children=count))
+        else:  # a single observed child is passed on unchanged
+            merged = p[:, 0] if count == 1 else config.product_rule.combine(p)
+        for (node, row, _, _), value in zip(cases, merged.tolist()):
+            result[node][row] = _clip(value)
     return result
 
 
 def reference_pvalues(
     graph: Graph, model: Module, data: Tensor, config: MembershipTestConfig, *, seed: int | None = None
 ) -> Tensor:
-    """Compute the membership p-values node by node in plain Python.
+    """Compute the membership p-values of the rows ``data`` node by node, as ``float64`` on the CPU.
 
     The children of a node come from ``graph`` alone. A leaf node is missing if its column is NaN, a
     product node merges its observed children and is missing without any, a sum node is missing or
-    merges all its children, and a missing root gives 1.
-
-    Args:
-        graph: Node graph of ``model`` from :func:`extract_graph`.
-        model: Circuit with a single root node.
-        data: Rows of shape ``(N, D)``; NaN marks a missing value.
-        config: Test configuration.
-        seed: Seed of the random numbers of the randomized mode.
-
-    Returns:
-        P-values of shape ``(N,)`` in ``float64`` on the CPU.
+    merges all its children, and a missing root gives 1. ``seed`` seeds the randomized mode.
     """
     data = data.detach().to(device="cpu", dtype=torch.float64)
     uniforms = None
@@ -461,36 +361,35 @@ def reference_pvalues(
     return _tensor([1.0 if value is None else value for value in root])
 
 
-# --------------------------------------------------------------------------------------------------
 # Model zoo
-# --------------------------------------------------------------------------------------------------
 
 NUM_CATEGORIES = 4
-# Kind of values that the test rows hold in the columns of a leaf family; one entry per supported family.
-COLUMN_KINDS: dict[type[LeafModule], str] = {
-    Normal: "real",
-    Laplace: "real",
-    Uniform: "bounded",
-    Histogram: "real",
-    LogNormal: "positive",
-    Exponential: "decreasing positive",
-    Gamma: "positive",
-    Bernoulli: "binary",
-    Categorical: "category",
-    Poisson: "count",
-    Geometric: "decreasing count",
-    Binomial: "count",
-    Hypergeometric: "count",
+DISCRETE_KINDS = ("binary", "category", "count", "decreasing count")
+# Every supported leaf family: (kind of the values of its columns in the test rows, its scope in the model
+# cat_features_mixed, its parameters). A pair (low, high) is drawn per entry, a number is constant; the
+# tail values of the test rows are unlikely in every node. In cat_features_mixed the scopes are neither
+# sorted nor contiguous and two run in descending column order: a feature index is not a column index.
+_FAMILIES: dict[type[LeafModule], tuple[str, list[int], dict[str, float | tuple[float, float]]]] = {
+    Normal: ("real", [9, 0], {"loc": (-1.0, 1.0), "scale": (0.6, 1.6)}),
+    LogNormal: ("positive", [3], {"loc": (-0.5, 0.5), "scale": (0.4, 0.7)}),
+    Exponential: ("decreasing positive", [12], {"rate": (0.5, 2.0)}),
+    Gamma: ("positive", [1], {"concentration": (3.0, 5.0), "rate": (1.5, 3.0)}),
+    Laplace: ("real", [7], {"loc": (-1.0, 1.0), "scale": (0.3, 0.6)}),
+    # The core fills a missing value with the lower bound, which must be in the support of every node.
+    Uniform: ("bounded", [5], {"low": -4.1, "high": (4.05, 4.2)}),
+    Histogram: ("real", [14], {}),
+    Bernoulli: ("binary", [2], {"probs": (0.01, 0.04)}),
+    Categorical: ("category", [10], {}),
+    Poisson: ("count", [13, 4], {"rate": (6.0, 9.0)}),
+    Geometric: ("decreasing count", [6], {"probs": (0.3, 0.6)}),
+    Binomial: ("count", [11], {"total_count": 30.0, "probs": (0.35, 0.65)}),
+    Hypergeometric: ("count", [8], {"K": 12.0, "N": 30.0, "n": 10.0}),
 }
-_DISCRETE_KINDS = ("binary", "category", "count", "decreasing count")
+COLUMN_KINDS = {cls: kind for cls, (kind, _, _) in _FAMILIES.items()}
 
 
 class _Source:
-    """Seeded source of ``float64`` parameter tensors on the default device.
-
-    The numbers come from a CPU generator of its own, so they depend neither on the device nor on the
-    global random state.
-    """
+    """Seeded source of ``float64`` parameters on the default device, drawn with a CPU generator."""
 
     def __init__(self, seed: int) -> None:
         self._generator = torch.Generator(device="cpu").manual_seed(seed)
@@ -498,9 +397,6 @@ class _Source:
 
     def tensor(self, values: Sequence) -> Tensor:
         return torch.tensor(values, dtype=torch.float64, device=self.device)
-
-    def full(self, value: float, *shape: int) -> Tensor:
-        return torch.full(shape, value, dtype=torch.float64, device=self.device)
 
     def uniform(self, low: float, high: float, *shape: int) -> Tensor:
         drawn = torch.rand(shape, generator=self._generator, dtype=torch.float64, device="cpu")
@@ -514,12 +410,7 @@ class _Source:
 
 @contextmanager
 def _global_seed(seed: int) -> Iterator[None]:
-    """Seed the global random streams for modules that draw their own structure or weights.
-
-    The streams are restored afterwards: the zoo is built lazily inside a test and must not change
-    what that test draws later.
-    """
-    # Factorize shuffles its group sizes with the legacy global generator of numpy.
+    """Seed (and afterwards restore) the global streams that Factorize and RatSPN draw from."""
     torch_state, numpy_state = torch.get_rng_state(), np.random.get_state()  # noqa: NPY002
     torch.manual_seed(seed)
     np.random.seed(seed)  # noqa: NPY002
@@ -530,122 +421,55 @@ def _global_seed(seed: int) -> Iterator[None]:
         np.random.set_state(numpy_state)  # noqa: NPY002
 
 
-def _shape(scope: Sequence[int], channels: int, repetitions: int) -> Node:
-    return (len(scope), channels, repetitions)
+def _leaf(
+    s: _Source, cls: type[LeafModule], scope: Sequence[int], channels: int = 1, repetitions: int = 1, **kwargs
+) -> LeafModule:
+    """Build a leaf with the parameters of ``_FAMILIES``; ``kwargs`` holds those of other families."""
+    shape = (len(scope), channels, repetitions)
+    for name, value in _FAMILIES[cls][2].items():
+        if isinstance(value, tuple):
+            kwargs[name] = s.uniform(*value, *shape)
+        else:
+            kwargs[name] = torch.full(shape, value, dtype=torch.float64, device=s.device)
+    return cls(scope=Scope(list(scope)), **kwargs)
 
 
-def _normal(source: _Source, scope: Sequence[int], channels: int = 1, repetitions: int = 1) -> Normal:
-    shape = _shape(scope, channels, repetitions)
-    return Normal(
-        scope=Scope(list(scope)),
-        loc=source.uniform(-1.0, 1.0, *shape),
-        scale=source.uniform(0.6, 1.6, *shape),
-    )
+def _mixed_family_leaves(s: _Source) -> list[LeafModule]:
+    """Return one leaf with two channels per family; the outer bins and the last category are unlikely."""
+    shape = (1, 2, 1)
+    inner = s.uniform(-1.0, 1.0, *shape, 3)
+    outer = s.uniform(-6.0, -5.0, *shape, 1)
+    common = s.uniform(-0.5, 0.5, *shape, NUM_CATEGORIES - 1)
+    rare = s.uniform(-5.0, -4.0, *shape, 1)
+    kwargs = {
+        # Bin edges that float32 holds exactly.
+        Histogram: {
+            "bin_edges": s.tensor([-12.0, -2.5, -1.0, 0.5, 2.5, 12.0]),
+            "logits": torch.cat([outer, inner, outer + 0.5], dim=-1),
+        },
+        Categorical: {"logits": torch.cat([common, rare], dim=-1)},
+    }
+    return [_leaf(s, cls, family[1], 2, **kwargs.get(cls, {})) for cls, family in _FAMILIES.items()]
 
 
-def _laplace(source: _Source, scope: Sequence[int], channels: int = 1, repetitions: int = 1) -> Laplace:
-    shape = _shape(scope, channels, repetitions)
-    return Laplace(
-        scope=Scope(list(scope)),
-        loc=source.uniform(-1.0, 1.0, *shape),
-        scale=source.uniform(0.3, 0.6, *shape),
-    )
+def _sum(s: _Source, inputs: Module | list[Module], *shape: int) -> Sum:
+    """Return a Sum with random weights of the given shape, normalized over the input channels."""
+    return Sum(inputs=inputs, weights=s.weights(*shape, dim=1))
 
 
-def _poisson(source: _Source, scope: Sequence[int], channels: int = 1, repetitions: int = 1) -> Poisson:
-    return Poisson(
-        scope=Scope(list(scope)), rate=source.uniform(6.0, 9.0, *_shape(scope, channels, repetitions))
-    )
-
-
-def _geometric(source: _Source, scope: Sequence[int], channels: int = 1, repetitions: int = 1) -> Geometric:
-    return Geometric(
-        scope=Scope(list(scope)), probs=source.uniform(0.3, 0.6, *_shape(scope, channels, repetitions))
-    )
-
-
-def _binomial(source: _Source, scope: Sequence[int], channels: int = 1, repetitions: int = 1) -> Binomial:
-    shape = _shape(scope, channels, repetitions)
-    return Binomial(
-        scope=Scope(list(scope)),
-        total_count=source.full(30.0, *shape),
-        probs=source.uniform(0.35, 0.65, *shape),
-    )
-
-
-def _mixed_family_leaves(source: _Source, channels: int) -> list[LeafModule]:
-    """Return one leaf module of each of the 13 supported families, on the columns 0 to 14.
-
-    The scopes are neither sorted nor contiguous, and two leaves have two features in descending
-    column order: a feature index is not a column index anywhere. The parameters are chosen so that
-    the tail values of the test rows (see ``_draw_row``) are unlikely in every node of every leaf.
-    """
-
-    def shape(scope: Sequence[int]) -> Node:
-        return _shape(scope, channels, 1)
-
-    # Bin edges that float32 holds exactly; the two outer bins are unlikely in every node.
-    edges = torch.tensor([-12.0, -2.5, -1.0, 0.5, 2.5, 12.0], device=source.device)
-    inner = source.uniform(-1.0, 1.0, *shape([14]), 3)
-    outer = source.uniform(-6.0, -5.0, *shape([14]), 1)
-    # The last category is rare in every node, so that a row can hold an unlikely category.
-    common = source.uniform(-0.5, 0.5, *shape([10]), NUM_CATEGORIES - 1)
-    rare = source.uniform(-5.0, -4.0, *shape([10]), 1)
-    return [
-        _normal(source, [9, 0], channels),
-        LogNormal(
-            scope=Scope([3]),
-            loc=source.uniform(-0.5, 0.5, *shape([3])),
-            scale=source.uniform(0.4, 0.7, *shape([3])),
-        ),
-        Exponential(scope=Scope([12]), rate=source.uniform(0.5, 2.0, *shape([12]))),
-        Gamma(
-            scope=Scope([1]),
-            concentration=source.uniform(3.0, 5.0, *shape([1])),
-            rate=source.uniform(1.5, 3.0, *shape([1])),
-        ),
-        _laplace(source, [7], channels),
-        # The core fills a missing value of a Uniform leaf with its lower bound before it evaluates the
-        # density, and raises if that is outside the support of a node: all nodes share the lower bound.
-        Uniform(
-            scope=Scope([5]), low=source.full(-4.1, *shape([5])), high=source.uniform(4.05, 4.2, *shape([5]))
-        ),
-        Histogram(scope=Scope([14]), bin_edges=edges, logits=torch.cat([outer, inner, outer + 0.5], dim=-1)),
-        Bernoulli(scope=Scope([2]), probs=source.uniform(0.01, 0.04, *shape([2]))),
-        Categorical(scope=Scope([10]), logits=torch.cat([common, rare], dim=-1)),
-        _poisson(source, [13, 4], channels),
-        _geometric(source, [6], channels),
-        _binomial(source, [11], channels),
-        Hypergeometric(
-            scope=Scope([8]),
-            K=source.full(12.0, *shape([8])),
-            N=source.full(30.0, *shape([8])),
-            n=source.full(10.0, *shape([8])),
-        ),
-    ]
-
-
-def _mixing_layer(
-    source: _Source, inputs: Module, channels: int, repetitions: int, features: int = 1
-) -> RepetitionMixingLayer:
-    """Build a RepetitionMixingLayer with weights that differ between the repetitions.
-
-    The constructor of the core normalizes and checks its weights along the channels, although the
-    layer mixes over the repetitions: a layer with one channel always starts with uniform weights.
-    The weights are therefore set after the construction.
-    """
+def _mixing_layer(s: _Source, inputs: Module, channels: int, repetitions: int, features: int = 1) -> Module:
+    """Return a RepetitionMixingLayer whose weights differ between the repetitions."""
     layer = RepetitionMixingLayer(inputs=inputs, out_channels=channels, num_repetitions=repetitions)
-    layer.log_weights = source.weights(features, channels, repetitions, dim=2).log()
+    # The constructor normalizes along the channels: with one channel the weights start uniform.
+    layer.log_weights = s.weights(features, channels, repetitions, dim=2).log()
     return layer
 
 
-def _shift_logits(source: _Source, model: Module) -> None:
-    """Add a constant per sum node to the logits of every sum module of a model.
+def _shift_logits(s: _Source, model: Module) -> None:
+    """Add a constant per sum node to the logits of every sum module, which leaves the weights unchanged.
 
-    The weights are the softmax of the logits along the mixed axis, so they stay as they are, and with
-    them the gradients of the core and the reference. But the weight setters of the core store the
-    logarithm of normalized weights: without the shift, ``exp(logits)`` would be the weights in every
-    model, and a pass that does not normalize the logits would give the same p-values.
+    The weight setters of the core store log(weights): without the shift a pass that takes exp(logits)
+    for the weights would give the same p-values.
     """
     for module in model.modules():
         if not isinstance(module, (Sum, ElementwiseSum)):  # RepetitionMixingLayer is a Sum
@@ -653,365 +477,194 @@ def _shift_logits(source: _Source, model: Module) -> None:
         shape = list(module.logits.shape)
         shape[module.sum_dim] = 1
         # At least 0.5 away from zero: exp(logits) sums to less than 0.61 or to more than 1.64.
-        distance = source.uniform(0.5, 1.5, *shape)
-        shift = torch.where(source.uniform(0.0, 1.0, *shape) < 0.5, -distance, distance)
+        distance = s.uniform(0.5, 1.5, *shape)
+        shift = torch.where(s.uniform(0.0, 1.0, *shape) < 0.5, -distance, distance)
         module.log_weights = module.logits.detach() + shift
 
 
-def _head(source: _Source, layer: Module, features: int, channels: int, repetitions: int) -> Module:
-    """Put sums, a product over the features and the mixtures down to a single root on top of a layer.
+def _head(s: _Source, layer: Module) -> Module:
+    """Put sums, a product over the features and mixtures down to a single root on top of a layer.
 
-    The sums directly above the layer have their own random weights for every feature, channel and
-    repetition, so that the root changes if two nodes of the layer are exchanged. A plain product
-    directly above the layer would not notice an exchange of features.
-
-    Args:
-        source: Source of the weights.
-        layer: Module under test.
-        features: Features of the real log-likelihood tensor of ``layer``.
-        channels: Its channels.
-        repetitions: Its repetitions.
+    The sums directly above the layer have their own weights for every node, so the root changes if two
+    nodes of the layer are exchanged; a plain product would not notice an exchange of features.
     """
-    inner = Sum(inputs=layer, weights=source.weights(features, channels, 2, repetitions, dim=1))
-    root: Module = Sum(inputs=Product(inputs=inner), weights=source.weights(1, 2, 1, repetitions, dim=1))
-    if repetitions > 1:
-        root = _mixing_layer(source, root, 1, repetitions)
-    return root
+    features, channels, repetitions = _shapes(layer, max(layer.scope.query) + 1)[0][layer]
+    inner = _sum(s, layer, features, channels, 2, repetitions)
+    root = _sum(s, Product(inputs=inner), 1, 2, 1, repetitions)
+    return _mixing_layer(s, root, 1, repetitions) if repetitions > 1 else root
 
 
-Builder = Callable[[_Source], tuple[Module, int]]
-_BUILDERS: dict[str, Builder] = {}
+Builder = Callable[[_Source], Module]
+Leaf = tuple  # (family, scope[, channels[, repetitions]]), the arguments of _leaf
 
 
-def _register(name: str) -> Callable[[Builder], Builder]:
-    def decorator(builder: Builder) -> Builder:
-        _BUILDERS[name] = builder
-        return builder
-
-    return decorator
+def _over_leaves(layer: Callable[..., Module], *leaves: Leaf, **kwargs) -> Builder:
+    """Return the builder of ``_head`` over ``layer(inputs=[leaves], **kwargs)``."""
+    return lambda s: _head(s, layer(inputs=[_leaf(s, *leaf) for leaf in leaves], **kwargs))
 
 
-@_register("node_fixture")
-def _node_fixture(source: _Source) -> tuple[Module, int]:
-    """The node-style circuit of the reference fixtures: every module holds a single node."""
-
-    def build(node: dict) -> Module:
-        if node["type"] == "gaussian":
-            return Normal(
-                scope=Scope([node["scope"]]),
-                loc=source.tensor([[[node["mean"]]]]),
-                scale=source.tensor([[[node["stdev"]]]]),
-            )
-        children = [build(child) for child in node["children"]]
-        if node["type"] == "product":
-            return Product(inputs=children)
-        return Sum(inputs=children, weights=source.tensor(node["weights"]))
-
-    return build(load_fixture()["circuit"]["structure"]), 4
+def _over_split(layer: Callable[..., Module], split: type[Split], leaf: Leaf, **kwargs) -> Builder:
+    """Return the builder of ``_head`` over ``layer`` over a split (``kwargs``) of a leaf."""
+    return lambda s: _head(s, layer(inputs=split(_leaf(s, *leaf), **kwargs)))
 
 
-@_register("node_dag_shared")
-def _node_dag_shared(source: _Source) -> tuple[Module, int]:
-    """A directed acyclic graph: one Sum module is an input of two Product modules."""
-    shared = Sum(inputs=_normal(source, [2, 3], channels=3), weights=source.weights(2, 3, 1, 1, dim=1))
-    left = Product(inputs=[_normal(source, [0, 1]), shared])
-    right = Product(inputs=[shared, _laplace(source, [1, 0])])
-    return Sum(inputs=[left, right], weights=source.weights(1, 2, 1, 1, dim=1)), 4
+def _elementwise_sum(inputs: Sequence[tuple[type[LeafModule], int]], *weight_shape: int) -> Builder:
+    """Return the builder of an ElementwiseSum over leaves (family, channels), weights (F, Ci, Co, I, R)."""
 
-
-@_register("node_product_root")
-def _node_product_root(source: _Source) -> tuple[Module, int]:
-    """A product node at the root, over two leaves and a sum of two products."""
-    components = [Product(inputs=[_normal(source, [1]), _laplace(source, [2])]) for _ in range(2)]
-    mixture = Sum(inputs=components, weights=source.weights(1, 2, 1, 1, dim=1))
-    return Product(inputs=[_normal(source, [0]), mixture, _laplace(source, [3])]), 4
-
-
-@_register("node_separated_mixture")
-def _node_separated_mixture(source: _Source) -> tuple[Module, int]:
-    """A mixture of two products whose leaves lie far apart, so that a row fits one component at most.
-
-    The product rule of the fitting component can exceed 1 while the sum node stays below 1: the clip
-    of the product node changes the result. In the other models all components are close together.
-    """
-
-    def component(centre: float) -> Product:
+    def build(s: _Source) -> Module:
         leaves = [
-            Normal(
-                scope=Scope([variable]),
-                loc=source.tensor([[[centre + 0.3 * variable]]]),
-                scale=source.tensor([[[1.0 + 0.2 * variable]]]),
-            )
-            for variable in range(3)
+            _leaf(s, cls, range(weight_shape[0]), channels, weight_shape[4]) for cls, channels in inputs
         ]
-        return Product(inputs=leaves)
+        return _head(s, ElementwiseSum(inputs=leaves, weights=s.weights(*weight_shape, dim=3)))
 
-    return Sum(inputs=[component(-4.0), component(4.0)], weights=source.tensor([0.3, 0.7])), 3
-
-
-@_register("layered_sum_product")
-def _layered_sum_product(source: _Source) -> tuple[Module, int]:
-    inner = Sum(inputs=_normal(source, [0, 1, 2, 3], channels=3), weights=source.weights(4, 3, 2, 1, dim=1))
-    return Sum(inputs=Product(inputs=inner), weights=source.weights(1, 2, 1, 1, dim=1)), 4
+    return build
 
 
-@_register("cat_features_mixed")
-def _cat_features_mixed(source: _Source) -> tuple[Module, int]:
-    """Cat along the features over all 13 leaf families; column 15 belongs to no leaf."""
-    cat = Cat(inputs=_mixed_family_leaves(source, channels=2), dim=1)
-    return _head(source, cat, 15, 2, 1), 16
+def _rat_spn(leaves: Sequence[Leaf], *, roots: int, repetitions: int, **kwargs) -> Builder:
+    """Return the builder of a RatSPN with two nodes per region over leaves with two channels."""
+
+    def build(s: _Source) -> Module:
+        modules = [_leaf(s, cls, scope, 2, repetitions) for cls, scope in leaves]
+        model = RatSPN(
+            leaf_modules=modules, n_root_nodes=roots, n_region_nodes=2, num_repetitions=repetitions, **kwargs
+        )
+        mixing = model.root_node if roots == 1 else model.root_node.inputs
+        mixing.log_weights = s.weights(1, roots, repetitions, dim=2).log()  # see _mixing_layer
+        return model
+
+    return build
 
 
-@_register("cat_channels")
-def _cat_channels(source: _Source) -> tuple[Module, int]:
-    scope = [0, 1, 2]
-    parts = [_normal(source, scope, channels=2), _laplace(source, scope, channels=3), _normal(source, scope)]
-    return _head(source, Cat(inputs=parts, dim=2), 3, 6, 1), 3
+def _node_dag_shared(s: _Source) -> Module:
+    """A directed acyclic graph: one Sum module is an input of two Product modules."""
+    shared = _sum(s, _leaf(s, Normal, [2, 3], 3), 2, 3, 1, 1)
+    left = Product(inputs=[_leaf(s, Normal, [0, 1]), shared])
+    right = Product(inputs=[shared, _leaf(s, Laplace, [1, 0])])
+    return _sum(s, [left, right], 1, 2, 1, 1)
 
 
-@_register("ep_list_broadcast")
-def _ep_list_broadcast(source: _Source) -> tuple[Module, int]:
-    """ElementwiseProduct over a list; the input in the middle has one channel and is broadcast."""
-    inputs = [
-        _normal(source, [0, 1, 2], channels=2),
-        _laplace(source, [3, 4, 5]),
-        _normal(source, [6, 7, 8], channels=2),
-    ]
-    return _head(source, ElementwiseProduct(inputs=inputs), 3, 2, 1), 9
+def _node_product_root(s: _Source) -> Module:
+    """A product node at the root, over two leaves and a sum of two products."""
+    components = [Product(inputs=[_leaf(s, Normal, [1]), _leaf(s, Laplace, [2])]) for _ in range(2)]
+    mixture = _sum(s, components, 1, 2, 1, 1)
+    return Product(inputs=[_leaf(s, Normal, [0]), mixture, _leaf(s, Laplace, [3])])
 
 
-@_register("ep_split_consecutive_k2")
-def _ep_split_consecutive_k2(source: _Source) -> tuple[Module, int]:
-    leaf = _normal(source, range(6), channels=2, repetitions=2)
-    layer = ElementwiseProduct(inputs=SplitConsecutive(leaf, num_splits=2))
-    return _head(source, layer, 3, 2, 2), 6
-
-
-@_register("ep_split_consecutive_k3")
-def _ep_split_consecutive_k3(source: _Source) -> tuple[Module, int]:
-    # The core accepts a split input only if its channels are divisible by the number of splits.
-    leaf = _normal(source, range(6), channels=3, repetitions=2)
-    layer = ElementwiseProduct(inputs=SplitConsecutive(leaf, num_splits=3))
-    return _head(source, layer, 2, 3, 2), 6
-
-
-@_register("ep_split_interleaved_k2")
-def _ep_split_interleaved_k2(source: _Source) -> tuple[Module, int]:
-    leaf = _normal(source, range(6), channels=2, repetitions=2)
-    layer = ElementwiseProduct(inputs=SplitInterleaved(leaf, num_splits=2))
-    return _head(source, layer, 3, 2, 2), 6
-
-
-@_register("ep_split_interleaved_k4")
-def _ep_split_interleaved_k4(source: _Source) -> tuple[Module, int]:
-    leaf = _laplace(source, range(8), channels=4)
-    layer = ElementwiseProduct(inputs=SplitInterleaved(leaf, num_splits=4))
-    return _head(source, layer, 2, 4, 1), 8
-
-
-@_register("ep_split_by_index")
-def _ep_split_by_index(source: _Source) -> tuple[Module, int]:
-    """Split by index over a discrete leaf whose features are not in column order."""
-    leaf = _poisson(source, [4, 0, 5, 1, 3, 2], channels=2)
-    layer = ElementwiseProduct(inputs=SplitByIndex(leaf, indices=[[0, 5, 2], [4, 1, 3]]))
-    return _head(source, layer, 3, 2, 1), 6
-
-
-@_register("outer_list_2x3")
-def _outer_list_2x3(source: _Source) -> tuple[Module, int]:
-    layer = OuterProduct(inputs=[_normal(source, [0, 1], channels=2), _laplace(source, [2, 3], channels=3)])
-    return _head(source, layer, 2, 6, 1), 4
-
-
-@_register("outer_list_three_inputs")
-def _outer_list_three_inputs(source: _Source) -> tuple[Module, int]:
-    inputs = [
-        _normal(source, [0, 1], channels=2),
-        _normal(source, [2, 3], channels=3),
-        _laplace(source, [4, 5], channels=2),
-    ]
-    return _head(source, OuterProduct(inputs=inputs), 2, 12, 1), 6
-
-
-@_register("outer_split_interleaved")
-def _outer_split_interleaved(source: _Source) -> tuple[Module, int]:
-    leaf = _normal(source, range(6), channels=2, repetitions=2)
-    layer = OuterProduct(inputs=SplitInterleaved(leaf, num_splits=2))
-    return _head(source, layer, 3, 4, 2), 6
-
-
-@_register("outer_split_consecutive")
-def _outer_split_consecutive(source: _Source) -> tuple[Module, int]:
-    leaf = _laplace(source, range(4), channels=2)
-    layer = OuterProduct(inputs=SplitConsecutive(leaf, num_splits=2))
-    return _head(source, layer, 2, 4, 1), 4
-
-
-@_register("outer_split_by_index")
-def _outer_split_by_index(source: _Source) -> tuple[Module, int]:
-    """OuterProduct over a split by index; other than an elementwise product, it depends on the part order."""
-    leaf = _normal(source, [2, 0, 3, 1], channels=2)
-    layer = OuterProduct(inputs=SplitByIndex(leaf, indices=[[3, 0], [1, 2]]))
-    return _head(source, layer, 2, 4, 1), 4
-
-
-@_register("elementwise_sum")
-def _elementwise_sum(source: _Source) -> tuple[Module, int]:
-    """ElementwiseSum over three discrete inputs; the one in the middle has one channel."""
-    scope = [0, 1, 2]
-    inputs = [
-        _poisson(source, scope, channels=2, repetitions=2),
-        _binomial(source, scope, channels=1, repetitions=2),
-        _poisson(source, scope, channels=2, repetitions=2),
-    ]
-    layer = ElementwiseSum(inputs=inputs, weights=source.weights(3, 2, 2, 3, 2, dim=3))
-    return _head(source, layer, 3, 4, 2), 3
-
-
-@_register("elementwise_sum_ci3_co2")
-def _elementwise_sum_ci3_co2(source: _Source) -> tuple[Module, int]:
-    """ElementwiseSum whose weights have five different axis lengths: (F, Ci, Co, I, R) = (5, 3, 2, 4, 1).
-
-    In the model above the input and the output channels (and the features and the inputs) agree in
-    number, so a pass that takes a count from the wrong axis of the weights would go unnoticed.
-    """
-    scope = [0, 1, 2, 3, 4]
-    inputs = [
-        _normal(source, scope, channels=3),
-        _laplace(source, scope, channels=1),
-        _normal(source, scope, channels=3),
-        _laplace(source, scope, channels=3),
-    ]
-    layer = ElementwiseSum(inputs=inputs, weights=source.weights(5, 3, 2, 4, 1, dim=3))
-    return _head(source, layer, 5, 6, 1), 5
-
-
-@_register("factorize_d7_depth2")
-def _factorize_d7_depth2(source: _Source) -> tuple[Module, int]:
-    """Factorize of 7 features into groups of 2, 2, 2 and 1; the leaf has one repetition, the layer 3."""
-    leaf = _normal(source, range(7), channels=2)
-    return _head(source, Factorize(inputs=[leaf], depth=2, num_repetitions=3), 4, 2, 3), 7
-
-
-@_register("factorize_d7_depth1_product")
-def _factorize_d7_depth1_product(source: _Source) -> tuple[Module, int]:
-    """Factorize of 7 features into groups of 4 and 3, directly below a Product."""
-    leaf = _laplace(source, range(7), channels=3, repetitions=2)
-    product = Product(inputs=Factorize(inputs=[leaf], depth=1, num_repetitions=2))
-    root = Sum(inputs=product, weights=source.weights(1, 3, 1, 2, dim=1))
-    return _mixing_layer(source, root, 1, 2), 7
-
-
-@_register("factorize_one_repetition_over_two")
-def _factorize_one_repetition_over_two(source: _Source) -> tuple[Module, int]:
-    """Factorize with one repetition over a leaf with two, which the core gives the same groups of 3 and 2."""
-    leaf = _normal(source, range(5), channels=2, repetitions=2)
-    return _head(source, Factorize(inputs=[leaf], depth=1, num_repetitions=1), 2, 2, 2), 5
-
-
-@_register("sum_repetition_broadcast")
-def _sum_repetition_broadcast(source: _Source) -> tuple[Module, int]:
-    """Two Sum modules whose weights and inputs disagree on the number of repetitions.
-
-    The first has an input with one repetition and weights with two, the second an input with two
-    repetitions and weights with one.
-    """
-    widened = Sum(inputs=_normal(source, [0, 1, 2], channels=3), weights=source.weights(3, 3, 2, 2, dim=1))
-    shared = Sum(inputs=Product(inputs=widened), weights=source.weights(1, 2, 1, 1, dim=1))
-    return _mixing_layer(source, shared, 1, 2), 3
-
-
-@_register("mixing_layer_two_channels")
-def _mixing_layer_two_channels(source: _Source) -> tuple[Module, int]:
-    """A RepetitionMixingLayer with two channels, each with its own weights over three repetitions."""
-    product = Product(inputs=_normal(source, [0, 1, 2], channels=2, repetitions=3))
-    mixing = _mixing_layer(source, product, 2, 3)
-    return Sum(inputs=mixing, weights=source.weights(1, 2, 1, 1, dim=1)), 3
-
-
-@_register("mixing_layer_four_features")
-def _mixing_layer_four_features(source: _Source) -> tuple[Module, int]:
-    """A RepetitionMixingLayer with four features: every feature and channel has its own weights.
-
-    All other mixing layers of the zoo have one feature, as in a RatSPN.
-    """
-    leaf = _normal(source, [0, 1, 2, 3], channels=2, repetitions=3)
-    return _head(source, _mixing_layer(source, leaf, 2, 3, features=4), 4, 2, 1), 4
-
-
-def _rat_spn(
-    source: _Source, leaves: list[LeafModule], *, roots: int, repetitions: int, **arguments
-) -> RatSPN:
-    """Build a RatSPN with two nodes per region and non-uniform weights of its mixture over repetitions."""
-    model = RatSPN(
-        leaf_modules=leaves, n_root_nodes=roots, n_region_nodes=2, num_repetitions=repetitions, **arguments
-    )
-    mixing = model.root_node if roots == 1 else model.root_node.inputs
-    assert isinstance(mixing, RepetitionMixingLayer)
-    # A fresh mixing layer with one channel has uniform weights (see _mixing_layer).
-    mixing.log_weights = source.weights(1, roots, repetitions, dim=2).log()
-    return model
-
-
-@_register("rat_ep_d6")
-def _rat_ep_d6(source: _Source) -> tuple[Module, int]:
-    leaf = _normal(source, range(6), channels=2, repetitions=2)
-    return _rat_spn(source, [leaf], roots=1, repetitions=2, depth=2, outer_product=False), 6
-
-
-@_register("rat_outer_d7")
-def _rat_outer_d7(source: _Source) -> tuple[Module, int]:
-    leaf = _normal(source, range(7), channels=2, repetitions=2)
-    return _rat_spn(source, [leaf], roots=1, repetitions=2, depth=2, outer_product=True), 7
-
-
-@_register("rat_interleaved_r3_depth3")
-def _rat_interleaved_r3_depth3(source: _Source) -> tuple[Module, int]:
-    leaf = _normal(source, range(9), channels=2, repetitions=3)
-    mode = SplitMode.interleaved(num_splits=2)
-    return _rat_spn(source, [leaf], roots=3, repetitions=3, depth=3, outer_product=False, split_mode=mode), 9
-
-
-@_register("rat_one_repetition_two_roots")
-def _rat_one_repetition_two_roots(source: _Source) -> tuple[Module, int]:
-    leaf = _laplace(source, range(8), channels=2)
-    return _rat_spn(source, [leaf], roots=2, repetitions=1, depth=2, outer_product=False), 8
-
-
-@_register("rat_mixed_leaves")
-def _rat_mixed_leaves(source: _Source) -> tuple[Module, int]:
-    """RatSPN over a continuous and a discrete leaf module with interleaved columns; column 8 is unused."""
+def _node_separated_mixture(s: _Source) -> Module:
+    """A mixture of two far apart products: the product rule can exceed 1 while the sum stays below 1."""
     leaves = [
-        _normal(source, [0, 2, 4, 6], channels=2, repetitions=2),
-        _poisson(source, [7, 5, 3, 1], channels=2, repetitions=2),
+        [{"type": "gaussian", "scope": v, "mean": c + 0.3 * v, "stdev": 1.0 + 0.2 * v} for v in range(3)]
+        for c in (-4.0, 4.0)
     ]
-    return _rat_spn(source, leaves, roots=1, repetitions=2, depth=2, outer_product=True), 9
+    components = [{"type": "product", "children": children} for children in leaves]
+    return build_fixture_circuit({"type": "sum", "weights": [0.3, 0.7], "children": components})
 
 
+def _layered_sum_product(s: _Source) -> Module:
+    inner = _sum(s, _leaf(s, Normal, range(4), 3), 4, 3, 2, 1)
+    return _sum(s, Product(inputs=inner), 1, 2, 1, 1)
+
+
+def _factorize_below_product(s: _Source) -> Module:
+    """Factorize of 7 features into groups of 4 and 3, directly below a Product."""
+    factorize = Factorize(inputs=[_leaf(s, Laplace, range(7), 3, 2)], depth=1, num_repetitions=2)
+    return _mixing_layer(s, _sum(s, Product(inputs=factorize), 1, 3, 1, 2), 1, 2)
+
+
+def _sum_repetition_broadcast(s: _Source) -> Module:
+    """Sums whose weights have more (lower Sum) or fewer (upper Sum) repetitions than their input."""
+    widened = _sum(s, _leaf(s, Normal, range(3), 3), 3, 3, 2, 2)
+    return _mixing_layer(s, _sum(s, Product(inputs=widened), 1, 2, 1, 1), 1, 2)
+
+
+def _mixing_layer_two_channels(s: _Source) -> Module:
+    mixing = _mixing_layer(s, Product(inputs=_leaf(s, Normal, range(3), 2, 3)), 2, 3)
+    return _sum(s, mixing, 1, 2, 1, 1)
+
+
+# The configurations of the comparison rotate along this order, with the RatSPN models last.
+_BUILDERS: dict[str, Builder] = {
+    # The node-style circuit of the reference fixtures: every module holds a single node.
+    "node_fixture": lambda s: build_fixture_circuit(),
+    "node_dag_shared": _node_dag_shared,
+    "node_product_root": _node_product_root,
+    "node_separated_mixture": _node_separated_mixture,
+    "layered_sum_product": _layered_sum_product,
+    "cat_features_mixed": lambda s: _head(s, Cat(inputs=_mixed_family_leaves(s), dim=1)),
+    "cat_channels": _over_leaves(
+        Cat, (Normal, range(3), 2), (Laplace, range(3), 3), (Normal, range(3)), dim=2
+    ),
+    # The input in the middle has one channel and is broadcast.
+    "ep_list_broadcast": _over_leaves(
+        ElementwiseProduct, (Normal, [0, 1, 2], 2), (Laplace, [3, 4, 5]), (Normal, [6, 7, 8], 2)
+    ),
+    # A split input needs channels divisible by the number of splits (2 by default).
+    "ep_split_consecutive_k2": _over_split(ElementwiseProduct, SplitConsecutive, (Normal, range(6), 2, 2)),
+    "ep_split_consecutive_k3": _over_split(
+        ElementwiseProduct, SplitConsecutive, (Normal, range(6), 3, 2), num_splits=3
+    ),
+    "ep_split_interleaved_k2": _over_split(ElementwiseProduct, SplitInterleaved, (Normal, range(6), 2, 2)),
+    "ep_split_interleaved_k4": _over_split(
+        ElementwiseProduct, SplitInterleaved, (Laplace, range(8), 4), num_splits=4
+    ),
+    # A discrete leaf whose features are not in column order.
+    "ep_split_by_index": _over_split(
+        ElementwiseProduct, SplitByIndex, (Poisson, [4, 0, 5, 1, 3, 2], 2), indices=[[0, 5, 2], [4, 1, 3]]
+    ),
+    "outer_list_2x3": _over_leaves(OuterProduct, (Normal, [0, 1], 2), (Laplace, [2, 3], 3)),
+    "outer_list_three_inputs": _over_leaves(
+        OuterProduct, (Normal, [0, 1], 2), (Normal, [2, 3], 3), (Laplace, [4, 5], 2)
+    ),
+    "outer_split_interleaved": _over_split(OuterProduct, SplitInterleaved, (Normal, range(6), 2, 2)),
+    "outer_split_consecutive": _over_split(OuterProduct, SplitConsecutive, (Laplace, range(4), 2)),
+    # Unlike an elementwise product, an outer product depends on the order of the parts.
+    "outer_split_by_index": _over_split(
+        OuterProduct, SplitByIndex, (Normal, [2, 0, 3, 1], 2), indices=[[3, 0], [1, 2]]
+    ),
+    # Discrete inputs; the one in the middle has one channel.
+    "elementwise_sum": _elementwise_sum([(Poisson, 2), (Binomial, 1), (Poisson, 2)], 3, 2, 2, 3, 2),
+    # Five different axis lengths of the weights, so that a count taken from the wrong axis shows up.
+    "elementwise_sum_ci3_co2": _elementwise_sum(
+        [(Normal, 3), (Laplace, 1), (Normal, 3), (Laplace, 3)], 5, 3, 2, 4, 1
+    ),
+    # Groups of 2, 2, 2 and 1; the leaf has one repetition, the layer three.
+    "factorize_d7_depth2": _over_leaves(Factorize, (Normal, range(7), 2), depth=2, num_repetitions=3),
+    "factorize_d7_depth1_product": _factorize_below_product,
+    # One grouping (of 3 and 2) for both repetitions of the leaf.
+    "factorize_one_repetition_over_two": _over_leaves(
+        Factorize, (Normal, range(5), 2, 2), depth=1, num_repetitions=1
+    ),
+    "sum_repetition_broadcast": _sum_repetition_broadcast,
+    "mixing_layer_two_channels": _mixing_layer_two_channels,
+    # Every feature and channel has its own weights; the other mixing layers have one feature.
+    "mixing_layer_four_features": lambda s: _head(
+        s, _mixing_layer(s, _leaf(s, Normal, range(4), 2, 3), 2, 3, features=4)
+    ),
+    "rat_ep_d6": _rat_spn([(Normal, range(6))], roots=1, repetitions=2, depth=2, outer_product=False),
+    "rat_outer_d7": _rat_spn([(Normal, range(7))], roots=1, repetitions=2, depth=2, outer_product=True),
+    "rat_interleaved_r3_depth3": _rat_spn(
+        [(Normal, range(9))], roots=3, repetitions=3, depth=3, split_mode=SplitMode.interleaved(num_splits=2)
+    ),
+    "rat_one_repetition_two_roots": _rat_spn([(Laplace, range(8))], roots=2, repetitions=1, depth=2),
+    # Interleaved columns of a continuous and a discrete leaf.
+    "rat_mixed_leaves": _rat_spn(
+        [(Normal, [0, 2, 4, 6]), (Poisson, [7, 5, 3, 1])], roots=1, repetitions=2, depth=2, outer_product=True
+    ),
+}
 ZOO_NAMES = tuple(_BUILDERS)
+# Models with a last data column that belongs to no leaf.
+_UNUSED_COLUMN = ("cat_features_mixed", "rat_mixed_leaves")
 
 
 @dataclass(frozen=True)
 class ZooModel:
-    """A model of the zoo with its node graph and its test rows.
-
-    Attributes:
-        name: Name in ``ZOO_NAMES``.
-        model: Circuit in ``float64`` with a single root node.
-        num_columns: Number of data columns ``D``.
-        graph: Node graph of the model from the core's forward pass.
-        rows: Test rows of shape ``(N, D)`` on the CPU; NaN marks a missing value.
-    """
+    """A ``float64`` model of the zoo with one root node, its node graph and its CPU test rows."""
 
     name: str
     model: Module
     num_columns: int
     graph: Graph
     rows: Tensor
-
-    def num_inner_nodes(self) -> int:
-        """Return the number of nodes above the leaves."""
-        return sum(len(module_graph.edges) for module_graph in self.graph.values())
 
     def leaves(self) -> list[LeafModule]:
         """Return the leaf modules of the model."""
@@ -1023,44 +676,38 @@ class ZooModel:
         assert len(found) == 1, f"{self.name} has {len(found)} modules of type {cls.__name__}."
         return found[0]
 
-    def has_discrete_leaves(self) -> bool:
-        """Return whether a leaf of the model belongs to a discrete family."""
-        return any(COLUMN_KINDS[type(leaf)] in _DISCRETE_KINDS for leaf in self.leaves())
-
 
 @cache
 def zoo_model(name: str) -> ZooModel:
     """Build a model of the zoo, its node graph and its test rows; the result is reused."""
-    builder = _BUILDERS[name]
     # The seed depends on the name alone: a new model does not change the other models.
     seed = zlib.crc32(name.encode())
-    # Sum, ElementwiseSum, RepetitionMixingLayer, Factorize and RatSPN create buffers (and partly
-    # weights) in the default dtype.
+    # Several modules create buffers (and partly weights) in the default dtype.
     with default_dtype(torch.float64), _global_seed(seed):
         source = _Source(seed)
-        model, num_columns = builder(source)
+        model = _BUILDERS[name](source)
         _shift_logits(source, model)
+    num_columns = max(model.scope.query) + 1 + (name in _UNUSED_COLUMN)
     graph = extract_graph(model, num_columns)
     return ZooModel(name, model, num_columns, graph, _test_rows(model, graph, num_columns, seed))
 
 
-# --------------------------------------------------------------------------------------------------
 # Test rows
-# --------------------------------------------------------------------------------------------------
+
+
+def _uniform(generator: torch.Generator) -> float:
+    return float(torch.rand((), generator=generator, dtype=torch.float64, device="cpu"))
 
 
 def _draw_value(kind: str, generator: torch.Generator, distance: float, tail: int) -> float:
-    """Draw the value of one column, see :func:`_draw_row`; ``tail`` is +1 or -1."""
-
-    def uniform() -> float:
-        return float(torch.rand((), generator=generator, dtype=torch.float64, device="cpu"))
+    """Draw the value of one column, see :func:`_test_rows`; ``tail`` is +1 or -1."""
 
     def integer(low: int, high: int) -> float:
         return float(torch.randint(low, high, (), generator=generator, device="cpu"))
 
     central = distance == 0.0
-    # A Bernoulli, a Geometric and an Exponential leaf have one unlikely tail only (the leaves of the
-    # zoo make the outcome 1 unlikely), and the categories of a Categorical leaf have no order.
+    # Bernoulli, Geometric and Exponential leaves have one unlikely tail only (the zoo makes the outcome
+    # 1 unlikely), and categories have no order.
     if kind == "binary":
         return 0.0 if central else 1.0
     if kind == "category":
@@ -1073,52 +720,28 @@ def _draw_value(kind: str, generator: torch.Generator, distance: float, tail: in
         value = float(torch.randn((), generator=generator, dtype=torch.float64, device="cpu"))
     elif kind == "bounded":
         # Just inside the support of the Uniform leaf, whose bounds are about -4.1 and 4.1.
-        value = tail * (4.0 - 0.08 * uniform())
+        value = tail * (4.0 - 0.08 * _uniform(generator))
     else:
-        value = tail * distance * (1.0 + 0.3 * uniform())
+        value = tail * distance * (1.0 + 0.3 * _uniform(generator))
     if kind in ("real", "bounded"):
         return value
     return math.exp(0.7 * (value if kind == "positive" or central else abs(value)))
 
 
-def _draw_row(kinds: Sequence[str], generator: torch.Generator, *, distance: float, sign: int) -> list[float]:
-    """Draw one complete row.
-
-    Args:
-        kinds: Kind of values of every column.
-        generator: CPU generator.
-        distance: 0 draws values near the centre of the leaf distributions. A positive number puts
-            every value about that many scale units into a tail. The rules at sum nodes multiply
-            with the fan-in, so the root is 1 unless the leaf p-values of a row are small.
-        sign: +1 or -1 for the upper or the lower tail in every column, 0 for a random tail per column.
-    """
-    row = []
-    for kind in kinds:
-        tail = sign
-        if sign == 0:
-            tail = (
-                1
-                if float(torch.rand((), generator=generator, dtype=torch.float64, device="cpu")) < 0.5
-                else -1
-            )
-        row.append(_draw_value(kind, generator, distance, tail))
-    return row
+def inner_nodes(graph: Graph, model: Module) -> dict[tuple[Module, Node], frozenset[int]]:
+    """Return the sum and product nodes over more than one but not all variables, with their scopes."""
+    num_variables = len(model.scope.query)
+    return {
+        key: scope
+        for key, scope in node_scopes(graph, model).items()
+        if graph[key[0]].kind in ("sum", "product") and 1 < len(scope) < num_variables
+    }
 
 
 def _engineered_scopes(model: Module, graph: Graph) -> list[list[int]]:
-    """Return two sets of columns: the scope of a small and of a large inner node of the model.
-
-    A row in which exactly such a set is missing has a missing inner node, which its parent must drop
-    from the number of its children. A model without an inner node between a single variable and the
-    whole scope gets the two halves of its variables.
-    """
+    """Return the scope of a small and of a large inner node, or the two halves of the variables."""
     variables = sorted(model.scope.query)
-    inner = {
-        scope
-        for (module, _), scope in node_scopes(graph, model).items()
-        if graph[module].kind != "leaf" and 1 < len(scope) < len(variables)
-    }
-    ordered = sorted(inner, key=lambda scope: (len(scope), sorted(scope)))
+    ordered = sorted(set(inner_nodes(graph, model).values()), key=lambda scope: (len(scope), sorted(scope)))
     half = len(variables) // 2
     small = sorted(ordered[0]) if ordered else variables[:half]
     large = sorted(ordered[-1]) if len(ordered) > 1 else variables[half:]
@@ -1126,19 +749,30 @@ def _engineered_scopes(model: Module, graph: Graph) -> list[list[int]]:
 
 
 def _test_rows(model: Module, graph: Graph, num_columns: int, seed: int) -> Tensor:
-    """Build the 16 rows of a model: complete rows, random missing values and engineered patterns."""
+    """Build the 16 rows of a model: complete rows, random missing values and engineered patterns.
+
+    A row draws its values ``distance`` scale units into a tail (0: near the centre), in the upper or
+    lower tail (``sign`` +1 or -1) or in a random tail per column (``sign`` 0). The rules at sum nodes
+    multiply with the fan-in, so the root is 1 unless the leaf p-values of a row are small.
+    """
     generator = torch.Generator(device="cpu").manual_seed(seed)
     variables = sorted(model.scope.query)
     nan = float("nan")
+    leaf_kinds = {
+        column: COLUMN_KINDS[type(leaf)]
+        for leaf in graph
+        if isinstance(leaf, LeafModule)
+        for column in leaf.scope.query
+    }
     # A column that belongs to no leaf holds real values.
-    kinds = ["real"] * num_columns
-    for leaf in graph:
-        if isinstance(leaf, LeafModule):
-            for column in leaf.scope.query:
-                kinds[column] = COLUMN_KINDS[type(leaf)]
+    kinds = [leaf_kinds.get(column, "real") for column in range(num_columns)]
 
     def draw(distance: float, sign: int) -> list[float]:
-        return _draw_row(kinds, generator, distance=distance, sign=sign)
+        row = []
+        for kind in kinds:
+            tail = sign or (1 if _uniform(generator) < 0.5 else -1)  # sign 0: a random tail per column
+            row.append(_draw_value(kind, generator, distance, tail))
+        return row
 
     def keep(row: list[float], observed: Sequence[int]) -> list[float]:
         return [value if column in observed else nan for column, value in enumerate(row)]
@@ -1147,8 +781,7 @@ def _test_rows(model: Module, graph: Graph, num_columns: int, seed: int) -> Tens
         return [nan if column in missing else value for column, value in enumerate(row)]
 
     rows = [draw(0.0, 0), draw(3.0, 1), draw(3.0, -1), draw(5.0, 0)]
-    # Missing completely at random, about 35 percent; at least one variable of the model is missing
-    # and at least one is observed.
+    # Missing completely at random, about 35 percent, with at least one variable missing and one observed.
     for distance, sign in ((0.0, 0), (3.0, 0), (5.0, 1), (5.0, -1), (8.0, 0)):
         drawn = torch.rand(len(variables), generator=generator, dtype=torch.float64, device="cpu")
         mask = (drawn < 0.35).tolist()
@@ -1159,7 +792,8 @@ def _test_rows(model: Module, graph: Graph, num_columns: int, seed: int) -> Tens
     rows.append([nan] * num_columns)
     rows.append(keep(draw(3.0, 1), variables[:1]))
     rows.append(keep(draw(5.0, -1), variables[-2:-1]))
-    # One tail per row: a one-sided test is informative only if no observed value lies in the other tail.
+    # A missing small or large inner node, which its parent must drop. One tail per row: a one-sided
+    # test is informative only if no observed value lies in the other tail.
     for scope, sign in zip(_engineered_scopes(model, graph), (1, -1)):
         rows.append(drop(draw(3.0, sign), scope))
         rows.append(keep(draw(5.0, sign), scope))
